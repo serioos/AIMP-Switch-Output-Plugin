@@ -1,0 +1,405 @@
+--- original/source/switchoutput.cpp
++++ safe/source/switchoutput.cpp
+@@ -16,7 +16,6 @@
+ #include <windows.h>
+ #include <mmreg.h>
+ #include <mmdeviceapi.h>
+-#include <endpointvolume.h>
+ #include <audiopolicy.h>
+ #include <objbase.h>
+ 
+@@ -45,9 +44,9 @@
+ // Constants
+ // ---------------------------------------------------------------------------
+ 
+-const wchar_t kPluginName[]  = L"SwitchOutput v1.4.0";
++const wchar_t kPluginName[]  = L"SwitchOutput v1.5.0 Safe";
+ const wchar_t kPluginAuthor[] = L"Artem Izmaylov (rewrite)";
+-const wchar_t kPluginDesc[]  = L"Switches AIMP and Windows sound output between two devices via hotkeys";
++const wchar_t kPluginDesc[]  = L"Safely switches AIMP and Windows playback outputs without changing volume";
+ 
+ const wchar_t kActionId[]       = L"aimp.switchoutput.action.toggle";
+ const wchar_t kActionIdSys[]    = L"aimp.switchoutput.action.toggle.system";
+@@ -135,24 +134,18 @@
+ 
+ struct Default { const wchar_t* key; const wchar_t* text; };
+ const Default kDefaults[] = {
+-    { L"aimp.switchoutput.action.toggle",     L"Switch to another output device" },
++    { L"aimp.switchoutput.action.toggle",     L"Toggle AIMP output device" },
+     { L"aimp.switchoutput.action.toggle.g",   L"Player" },
+-    { L"aimp.switchoutput.action.system",     L"Switch Windows default output device" },
+-    { L"aimp.switchoutput.dlg.sys1",          L"Windows device 1:" },
+-    { L"aimp.switchoutput.dlg.sys2",          L"Windows device 2:" },
++    { L"aimp.switchoutput.action.system",     L"Toggle Windows default output device" },
++    { L"aimp.switchoutput.dlg.sys1",          L"Windows default output 1:" },
++    { L"aimp.switchoutput.dlg.sys2",          L"Windows default output 2:" },
+     { L"aimp.switchoutput.dlg.none",          L"(none)" },
+     { L"aimp.switchoutput.dlg.disconnected",  L"(not connected)" },
+     { L"aimp.switchoutput.msg.system",        L"Windows output: %s" },
+     { L"aimp.switchoutput.msg.sysnotconfigured", L"SwitchOutput: no Windows devices configured" },
+-    { L"aimp.switchoutput.dlg.volaimp",       L"AIMP (mixer) %" },
+-    { L"aimp.switchoutput.dlg.volsys",        L"System vol. %" },
+-    { L"aimp.switchoutput.dlg.volhint",
+-      L"Optional volumes (0-100) in the Windows volume mixer, applied when switching to that device; leave a box "
+-      L"empty to keep the current volume. \"System\" is the device's master volume, \"AIMP (mixer)\" is AIMP's own "
+-      L"slider in the mixer's Apps list (AIMP's internal volume is never changed)." },
+     { L"aimp.switchoutput.dlg.settings",      L"SwitchOutput Plugin - Settings" },
+-    { L"aimp.switchoutput.dlg.device1",       L"Device 1:" },
+-    { L"aimp.switchoutput.dlg.device2",       L"Device 2:" },
++    { L"aimp.switchoutput.dlg.device1",       L"AIMP output 1:" },
++    { L"aimp.switchoutput.dlg.device2",       L"AIMP output 2:" },
+     { L"aimp.switchoutput.dlg.notify",        L"Show a notification after switching" },
+     { L"aimp.switchoutput.dlg.hotkeyhint",    L"[!] Click here to set up a hotkey in Settings\\Player\\Hotkeys" },
+     { L"aimp.switchoutput.dlg.ok",            L"OK" },
+@@ -523,203 +516,8 @@
+     return false;
+ }
+ 
+-// ---------------------------------------------------------------------------
+-// Optional per-device volumes, applied when a switch happens. These are the values
+-// shown in the Windows volume mixer - AIMP's own internal volume is never touched.
+-//   slot 0/1 = AIMP device 1/2, slot 2/3 = Windows device 1/2
+-//   .sys  = master volume of the Windows device (the "System > Volume" slider)
+-//   .aimp = AIMP's app slider for that device in the mixer's "Apps" list
+-//   percent 0..100, -1 = leave alone
+-//
+-// Ordering: a LOWER master volume is applied before the switch, a HIGHER one only
+-// after it succeeded, so a louder device never gets a blast at the old level. (A
+-// Windows device that is about to become the default is silent until the switch, so
+-// its master volume is always set up front.) AIMP only has an app slider on a device
+-// once it plays there, so that one is applied by a short background watcher.
+-// ---------------------------------------------------------------------------
+-
+-const wchar_t* const kCfgVol[4][2] = {
+-    { L"SwitchOutput\\AimpDevice1_AimpVol", L"SwitchOutput\\AimpDevice1_SysVol" },
+-    { L"SwitchOutput\\AimpDevice2_AimpVol", L"SwitchOutput\\AimpDevice2_SysVol" },
+-    { L"SwitchOutput\\SysDevice1_AimpVol",  L"SwitchOutput\\SysDevice1_SysVol"  },
+-    { L"SwitchOutput\\SysDevice2_AimpVol",  L"SwitchOutput\\SysDevice2_SysVol"  },
+-};
+-
+-struct SlotVolume { int aimp = -1; int sys = -1; };
+-
+-SlotVolume LoadSlotVolume(int slot) {
+-    SlotVolume v;
+-    for (int k = 0; k < 2; ++k) {
+-        int val = -1;
+-        Ptr<IAIMPString> key = MakeString(kCfgVol[slot][k]);
+-        if (g.config && key && SUCCEEDED(g.config->GetValueAsInt32(key.get(), &val)) && val >= 0 && val <= 100)
+-            (k == 0 ? v.aimp : v.sys) = val;
+-    }
+-    return v;
+-}
+-
+-void SaveSlotVolume(int slot, const SlotVolume& v) {
+-    const int vals[2] = { v.aimp, v.sys };
+-    for (int k = 0; k < 2; ++k) {
+-        Ptr<IAIMPString> key = MakeString(kCfgVol[slot][k]);
+-        if (g.config && key) g.config->SetValueAsInt32(key.get(), vals[k]);
+-    }
+-}
+-
+-// Endpoint volume of a Windows render device ("" = current default device).
+-Ptr<IAudioEndpointVolume> OpenEndpointVolume(const std::wstring& id) {
+-    Ptr<IAudioEndpointVolume> vol;
+-    Ptr<IMMDeviceEnumerator> en;
+-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+-                                  __uuidof(IMMDeviceEnumerator), en.put_void());
+-    if (FAILED(hr) || !en) { Log(L"volume: enumerator failed, hr=" + std::to_wstring(static_cast<long>(hr))); return vol; }
+-    Ptr<IMMDevice> dev;
+-    hr = id.empty() ? en->GetDefaultAudioEndpoint(eRender, eConsole, dev.put())
+-                    : en->GetDevice(id.c_str(), dev.put());
+-    if (FAILED(hr) || !dev) { Log(L"volume: device lookup failed, hr=" + std::to_wstring(static_cast<long>(hr))); return vol; }
+-    hr = dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, vol.put_void());
+-    if (FAILED(hr)) { vol.reset(); Log(L"volume: Activate failed, hr=" + std::to_wstring(static_cast<long>(hr))); }
+-    return vol;
+-}
+-
+-float GetSysVolume(const std::wstring& id) {  // 0..1, or -1 if unknown
+-    ComScope com;
+-    if (!com.usable()) return -1.f;
+-    Ptr<IAudioEndpointVolume> v = OpenEndpointVolume(id);
+-    float level = -1.f;
+-    if (!v) return -1.f;
+-    const HRESULT hr = v->GetMasterVolumeLevelScalar(&level);
+-    if (FAILED(hr)) { Log(L"volume: GetMasterVolumeLevelScalar failed, hr=" + std::to_wstring(static_cast<long>(hr))); return -1.f; }
+-    return level;
+-}
+-
+-void SetSysVolumeF(const std::wstring& id, float level) {
+-    ComScope com;
+-    if (!com.usable()) { Log(L"volume: COM unavailable"); return; }
+-    Ptr<IAudioEndpointVolume> v = OpenEndpointVolume(id);
+-    if (!v) return;
+-    const float clamped = std::min(1.f, std::max(0.f, level));
+-    const HRESULT hr = v->SetMasterVolumeLevelScalar(clamped, nullptr);
+-    Log(L"volume: system " + (id.empty() ? std::wstring(L"(default device)") : id) + L" -> " +
+-        std::to_wstring(static_cast<int>(clamped * 100.f + 0.5f)) + L"%, hr=" + std::to_wstring(static_cast<long>(hr)));
+-}
+-
+-// AIMP names outputs like "WASAPI: Headphones" or "WASAPI: Windows Default". Find the Windows
+-// playback device that name refers to; "" means "use the current Windows default device".
+-std::wstring ResolveAimpOutputToEndpoint(const std::wstring& aimpName) {
+-    std::wstring rest = aimpName;
+-    const size_t colon = rest.find(L": ");
+-    if (colon != std::wstring::npos) rest = rest.substr(colon + 2);
+-    if (rest.empty()) return {};
+-
+-    ComScope com;
+-    if (!com.usable()) return {};
+-    const std::vector<SysDevice> devices = EnumSystemDevices();
+-    auto starts = [](const std::wstring& a, const std::wstring& b) {      // a starts with b, ignoring case
+-        return a.size() >= b.size() && EqualsNoCase(a.substr(0, b.size()), b);
+-    };
+-    for (const auto& d : devices) if (EqualsNoCase(d.name, rest)) return d.id;      // exact friendly name
+-    for (const auto& d : devices) if (!d.desc.empty() && EqualsNoCase(d.desc, rest)) return d.id;   // exact short name
+-    for (const auto& d : devices) if (starts(d.name, rest)) return d.id;            // prefix
+-    Log(L"volume: no Windows device matches AIMP output '" + aimpName + L"' (using default device)");
+-    return {};
+-}
+-
+-// Sets AIMP's per-app slider (the Windows mixer's "Apps" entry) on one playback device
+-// ("" = current default). Returns how many of AIMP's audio sessions were adjusted.
+-int SetAimpSessionVolume(const std::wstring& deviceId, float level, HRESULT* why) {
+-    ComScope com;
+-    if (!com.usable()) return 0;
+-    Ptr<IMMDeviceEnumerator> en;
+-    HRESULT hr = CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+-                                  __uuidof(IMMDeviceEnumerator), en.put_void());
+-    Ptr<IMMDevice> dev;
+-    if (SUCCEEDED(hr) && en)
+-        hr = deviceId.empty() ? en->GetDefaultAudioEndpoint(eRender, eConsole, dev.put())
+-                              : en->GetDevice(deviceId.c_str(), dev.put());
+-    Ptr<IAudioSessionManager2> mgr;
+-    if (SUCCEEDED(hr) && dev) hr = dev->Activate(__uuidof(IAudioSessionManager2), CLSCTX_ALL, nullptr, mgr.put_void());
+-    Ptr<IAudioSessionEnumerator> list;
+-    if (SUCCEEDED(hr) && mgr) hr = mgr->GetSessionEnumerator(list.put());
+-    if (why) *why = hr;
+-    if (FAILED(hr) || !list) return 0;
+-
+-    int count = 0, adjusted = 0;
+-    list->GetCount(&count);
+-    const DWORD myPid = GetCurrentProcessId();                  // this plugin lives inside AIMP.exe
+-    for (int i = 0; i < count; ++i) {
+-        Ptr<IAudioSessionControl> ctl;
+-        if (FAILED(list->GetSession(i, ctl.put())) || !ctl) continue;
+-        Ptr<IAudioSessionControl2> ctl2;
+-        DWORD pid = 0;
+-        if (FAILED(ctl->QueryInterface(__uuidof(IAudioSessionControl2), ctl2.put_void())) || !ctl2 ||
+-            FAILED(ctl2->GetProcessId(&pid)) || pid != myPid)
+-            continue;
+-        Ptr<ISimpleAudioVolume> vol;
+-        if (SUCCEEDED(ctl->QueryInterface(__uuidof(ISimpleAudioVolume), vol.put_void())) && vol &&
+-            SUCCEEDED(vol->SetMasterVolume(std::min(1.f, std::max(0.f, level)), nullptr)))
+-            ++adjusted;
+-    }
+-    return adjusted;
+-}
+-
+-LONG g_volGen = 0;       // bumped to cancel older watchers
+-LONG g_volActive = 0;    // running watcher threads (Finalize waits for 0)
+-
+-struct VolJob { std::wstring device; float level; LONG gen; };
+-
+-DWORD WINAPI VolumeWatcher(LPVOID param) {
+-    std::unique_ptr<VolJob> job(static_cast<VolJob*>(param));
+-    const ULONGLONG deadline = GetTickCount64() + 20000;          // AIMP may need a moment (or a Play press)
+-    int hits = 0, last = 0;
+-    HRESULT why = S_OK;
+-    while (GetTickCount64() < deadline && InterlockedCompareExchange(&g_volGen, 0, 0) == job->gen) {
+-        const int n = SetAimpSessionVolume(job->device, job->level, &why);
+-        if (n > 0) { last = n; if (++hits >= 3) break; Sleep(400); }   // re-apply: sessions/persisted level can lag
+-        else Sleep(250);
+-    }
+-    Log(hits > 0 ? L"volume: AIMP mixer slider set on " + std::to_wstring(last) + L" session(s), device " +
+-                       (job->device.empty() ? std::wstring(L"(default)") : job->device)
+-                 : L"volume: AIMP session not found on device " +
+-                       (job->device.empty() ? std::wstring(L"(default)") : job->device) +
+-                       L" (hr=" + std::to_wstring(static_cast<long>(why)) + L")");
+-    job.reset();
+-    InterlockedDecrement(&g_volActive);
+-    return 0;
+-}
+-
+-void StartAimpMixerVolume(const std::wstring& device, int percent) {
+-    VolJob* job = new VolJob{ device, percent / 100.f, InterlockedIncrement(&g_volGen) };   // cancels older watchers
+-    InterlockedIncrement(&g_volActive);
+-    HANDLE h = CreateThread(nullptr, 0, VolumeWatcher, job, 0, nullptr);
+-    if (h) CloseHandle(h);
+-    else { InterlockedDecrement(&g_volActive); delete job; }
+-}
+-
+-void StopVolumeWatchers() {
+-    InterlockedIncrement(&g_volGen);
+-    for (int i = 0; i < 200 && InterlockedCompareExchange(&g_volActive, 0, 0) > 0; ++i) Sleep(20);
+-    Sleep(30);                                                     // let the last thread leave the DLL's code
+-}
+-
+-struct VolumePlan {
+-    SlotVolume want;
+-    std::wstring device;                      // Windows device the volumes refer to ("" = current default)
+-    bool sysEarly = false;                    // set master volume up front regardless of direction
+-    bool sysLater = false;
+-};
+-
+-void VolumeBefore(VolumePlan& p) {
+-    if (p.want.sys < 0) return;
+-    const float cur = GetSysVolume(p.device), target = p.want.sys / 100.f;
+-    if (p.sysEarly || cur < 0.f || target <= cur) SetSysVolumeF(p.device, target);
+-    else p.sysLater = true;
+-}
+-
+-void VolumeAfter(const VolumePlan& p) {       // call after a successful switch
+-    if (p.sysLater) SetSysVolumeF(p.device, p.want.sys / 100.f);
+-    if (p.want.aimp >= 0) StartAimpMixerVolume(p.device, p.want.aimp);
+-}
++// Volume automation intentionally removed in the safe build.
++// Switching outputs must never modify endpoint or per-application volume.
+ 
+ void ToggleSystemOutput() {
+     LogReset();
+@@ -727,9 +525,8 @@
+     const std::wstring id1 = CfgGetString(kCfgSysDevice1);
+     const std::wstring id2 = CfgGetString(kCfgSysDevice2);
+     std::vector<std::wstring> ids;
+-    std::vector<int> slots;                    // 2 / 3 = Windows device 1 / 2
+-    if (!id1.empty()) { ids.push_back(id1); slots.push_back(2); }
+-    if (!id2.empty() && id2 != id1) { ids.push_back(id2); slots.push_back(3); }
++    if (!id1.empty()) ids.push_back(id1);
++    if (!id2.empty() && id2 != id1) ids.push_back(id2);
+     if (ids.empty()) { Notify(Tr(L"aimp.switchoutput.msg.sysnotconfigured")); return; }
+ 
+     ComScope com;
+@@ -757,13 +554,7 @@
+         if (target == current) return;
+         if (!active(target)) { lastError = TrFmt(L"aimp.switch.err.unavailable", nameOf(target)); continue; }
+         Log(L"switching to: " + target);
+-        VolumePlan plan;
+-        plan.want = LoadSlotVolume(slots[idx]);
+-        plan.device = target;
+-        plan.sysEarly = true;
+-        VolumeBefore(plan);
+         if (SetDefaultSystem(target)) {
+-            VolumeAfter(plan);
+             Log(L"notify");
+             if (CfgGetBool(kCfgNotify, true))
+                 Notify(TrFmt(L"aimp.switchoutput.msg.system", nameOf(target)));
+@@ -786,9 +577,8 @@
+ 
+     // Build the candidate list in priority order, without empties/duplicates.
+     std::vector<std::wstring> devices;
+-    std::vector<int> slots;                    // 0 / 1 = AIMP device 1 / 2
+-    if (!dev1.empty()) { devices.push_back(dev1); slots.push_back(0); }
+-    if (!dev2.empty() && !EqualsNoCase(dev1, dev2)) { devices.push_back(dev2); slots.push_back(1); }
++    if (!dev1.empty()) devices.push_back(dev1);
++    if (!dev2.empty() && !EqualsNoCase(dev1, dev2)) devices.push_back(dev2);
+ 
+     if (devices.empty()) {
+         Notify(Tr(L"aimp.switchoutput.msg.notconfigured"));
+@@ -820,16 +610,7 @@
+             lastError = TrFmt(L"aimp.switch.err.unavailable", target);
+             continue;                             // try the other device, if any
+         }
+-        VolumePlan plan;
+-        plan.want = LoadSlotVolume(slots[idx]);
+-        if (plan.want.sys >= 0 || plan.want.aimp >= 0) {
+-            plan.device = ResolveAimpOutputToEndpoint(target);   // the Windows device AIMP will play on
+-            Log(L"volume: AIMP output '" + target + L"' -> Windows device '" +
+-                (plan.device.empty() ? std::wstring(L"(default)") : plan.device) + L"'");
+-        }
+-        VolumeBefore(plan);
+         if (SetOutput(target)) {
+-            VolumeAfter(plan);
+             if (CfgGetBool(kCfgNotify, true))
+                 Notify(TrFmt(L"aimp.switchoutput.msg.switched", target));
+             return;
+@@ -862,13 +643,12 @@
+ // Settings dialog (plain Win32, DPI aware, modal to AIMP's options window)
+ // ---------------------------------------------------------------------------
+ 
+-enum : int { ID_COMBO1 = 101, ID_COMBO2, ID_NOTIFY, ID_HINT, ID_SYS1, ID_SYS2, ID_VOL_BASE = 200 };
++enum : int { ID_COMBO1 = 101, ID_COMBO2, ID_NOTIFY, ID_HINT, ID_SYS1, ID_SYS2 };
+ 
+ struct Dialog {
+     HWND wnd = nullptr, parent = nullptr;
+     HWND combo1 = nullptr, combo2 = nullptr, notify = nullptr, hint = nullptr;
+     HWND sys1 = nullptr, sys2 = nullptr;
+-    HWND vol[4][2] = {};                 // [slot][0 = AIMP, 1 = system]
+     std::vector<SysDevice> sysDevices;   // index 0 = "(none)"
+     HFONT font = nullptr, linkFont = nullptr;
+     bool done = false, accepted = false, openHotkeys = false;
+@@ -1003,7 +783,7 @@
+     LOGFONTW lf = ncm.lfMessageFont; lf.lfUnderline = TRUE;
+     d.linkFont = CreateFontIndirectW(&lf);
+ 
+-    const int W = S(560), H = S(360), pad = S(14), cw = W - 2 * pad;
++    const int W = S(560), H = S(340), pad = S(14), cw = W - 2 * pad;
+     RECT rc{ 0, 0, W, H };
+     AdjustWindowRectEx(&rc, WS_CAPTION | WS_SYSMENU, FALSE, WS_EX_DLGMODALFRAME | WS_EX_CONTROLPARENT);
+ 
+@@ -1022,34 +802,16 @@
+         return c;
+     };
+     const int cx = 14;
+-    const int edW = 84, gap = 8;                                  // DIP
+-    const int comboW = cw - 2 * S(edW + gap);                     // px
+-    const int x1 = cx + (W - 2 * pad - 2 * S(edW + gap)) * 96 / static_cast<int>(dpi) + gap;   // DIP
+-    const int x2 = x1 + edW + gap;
+-    auto row = [&](const wchar_t* labelKey, int y, DWORD comboStyle, int comboId, HWND& combo, int slot) {
+-        mk(L"STATIC", Tr(labelKey), SS_LEFT, cx, y, comboW, 16, -1);
+-        mk(L"STATIC", Tr(L"aimp.switchoutput.dlg.volaimp"), SS_LEFT, x1, y, S(edW), 16, -1);
+-        mk(L"STATIC", Tr(L"aimp.switchoutput.dlg.volsys"),  SS_LEFT, x2, y, S(edW), 16, -1);
+-        combo = mk(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | comboStyle, cx, y + 18, comboW, 200, comboId);
+-        const SlotVolume sv = LoadSlotVolume(slot);
+-        for (int k = 0; k < 2; ++k) {
+-            const int val = (k == 0) ? sv.aimp : sv.sys;
+-            HWND e = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", val >= 0 ? std::to_wstring(val).c_str() : L"",
+-                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL | ES_CENTER,
+-                                     S(k == 0 ? x1 : x2), S(y + 18), S(edW), S(23), d.wnd,
+-                                     reinterpret_cast<HMENU>(static_cast<INT_PTR>(ID_VOL_BASE + slot * 2 + k)),
+-                                     inst, nullptr);
+-            SendMessageW(e, EM_SETLIMITTEXT, 3, 0);
+-            d.vol[slot][k] = e;
+-        }
++    auto row = [&](const wchar_t* labelKey, int y, DWORD comboStyle, int comboId, HWND& combo) {
++        mk(L"STATIC", Tr(labelKey), SS_LEFT, cx, y, cw, 16, -1);
++        combo = mk(L"COMBOBOX", L"", WS_TABSTOP | WS_VSCROLL | comboStyle, cx, y + 18, cw, 200, comboId);
+     };
+-    row(L"aimp.switchoutput.dlg.device1", 14,  CBS_DROPDOWN | CBS_AUTOHSCROLL, ID_COMBO1, d.combo1, 0);
+-    row(L"aimp.switchoutput.dlg.device2", 66,  CBS_DROPDOWN | CBS_AUTOHSCROLL, ID_COMBO2, d.combo2, 1);
+-    row(L"aimp.switchoutput.dlg.sys1",    122, CBS_DROPDOWNLIST,               ID_SYS1,   d.sys1,   2);
+-    row(L"aimp.switchoutput.dlg.sys2",    174, CBS_DROPDOWNLIST,               ID_SYS2,   d.sys2,   3);
+-    d.notify = mk(L"BUTTON", Tr(L"aimp.switchoutput.dlg.notify"), WS_TABSTOP | BS_AUTOCHECKBOX, cx, 224, cw, 20, ID_NOTIFY);
+-    mk(L"STATIC", Tr(L"aimp.switchoutput.dlg.volhint"), SS_LEFT, cx, 250, cw, 34, -1);
+-    d.hint   = mk(L"STATIC", Tr(L"aimp.switchoutput.dlg.hotkeyhint"), SS_NOTIFY | SS_LEFT, cx, 290, cw, 18, ID_HINT);
++    row(L"aimp.switchoutput.dlg.device1", 14,  CBS_DROPDOWN | CBS_AUTOHSCROLL, ID_COMBO1, d.combo1);
++    row(L"aimp.switchoutput.dlg.device2", 66,  CBS_DROPDOWN | CBS_AUTOHSCROLL, ID_COMBO2, d.combo2);
++    row(L"aimp.switchoutput.dlg.sys1",    128, CBS_DROPDOWNLIST,               ID_SYS1,   d.sys1);
++    row(L"aimp.switchoutput.dlg.sys2",    180, CBS_DROPDOWNLIST,               ID_SYS2,   d.sys2);
++    d.notify = mk(L"BUTTON", Tr(L"aimp.switchoutput.dlg.notify"), WS_TABSTOP | BS_AUTOCHECKBOX, cx, 234, cw, 20, ID_NOTIFY);
++    d.hint   = mk(L"STATIC", Tr(L"aimp.switchoutput.dlg.hotkeyhint"), SS_NOTIFY | SS_LEFT, cx, 264, cw, 18, ID_HINT);
+     SendMessageW(d.hint, WM_SETFONT, reinterpret_cast<WPARAM>(d.linkFont), TRUE);
+     const int bw = S(88), by = H - S(14) - S(26);
+     CreateWindowExW(0, L"BUTTON", Tr(L"aimp.switchoutput.dlg.ok").c_str(),
+@@ -1094,14 +856,6 @@
+         CfgSetString(kCfgSysDevice1, SysComboId(d, d.sys1));
+         CfgSetString(kCfgSysDevice2, SysComboId(d, d.sys2));
+         CfgSetBool(kCfgNotify, SendMessageW(d.notify, BM_GETCHECK, 0, 0) == BST_CHECKED);
+-        for (int slot = 0; slot < 4; ++slot) {
+-            int out[2];
+-            for (int k = 0; k < 2; ++k) {
+-                const std::wstring t = ComboText(d.vol[slot][k]);   // trimmed edit text
+-                out[k] = t.empty() ? -1 : std::min(100, std::max(0, _wtoi(t.c_str())));
+-            }
+-            SaveSlotVolume(slot, SlotVolume{ out[0], out[1] });
+-        }
+         if (g.config) g.config->FlushCache();
+     }
+ 
+@@ -1231,7 +985,6 @@
+     }
+ 
+     static void Cleanup() {
+-        StopVolumeWatchers();
+         UnregisterClassW(kDlgClass, g_inst);
+         if (g.core && g.action) g.core->UnregisterExtension(g.action.get());
+         if (g.core && g.actionSys) g.core->UnregisterExtension(g.actionSys.get());
