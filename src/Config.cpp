@@ -13,6 +13,8 @@ constexpr wchar_t kKeyApplyHeadphonesVol[] = L"AudioSwitcher\\ApplyHeadphonesVol
 constexpr wchar_t kKeyApplySpeakerVol[]    = L"AudioSwitcher\\ApplySpeakerVolume";
 constexpr wchar_t kKeyApplyWindowsVol[]    = L"AudioSwitcher\\ApplyToWindowsEndpoint";
 constexpr wchar_t kKeyApplyAimpVol[]       = L"AudioSwitcher\\ApplyToAimpVolume";
+constexpr wchar_t kKeyAimpGlobalHotkey[]   = L"AudioSwitcher\\AimpGlobalHotkey";
+constexpr wchar_t kKeySystemGlobalHotkey[] = L"AudioSwitcher\\SystemGlobalHotkey";
 
 std::wstring ReadStr(IAIMPCore* core, IAIMPServiceConfig* cfg, const wchar_t* key) {
     ComPtr<IAIMPString> keyStr(AimpStringHelper::Create(core, key));
@@ -66,6 +68,8 @@ void PluginConfig::Load(IAIMPCore* core) {
     applySpeakerVolume     = ReadInt(core, cfg.Get(), kKeyApplySpeakerVol, 1) != 0;
     applyToWindowsEndpoint = ReadInt(core, cfg.Get(), kKeyApplyWindowsVol, 1) != 0;
     applyToAimpVolume      = ReadInt(core, cfg.Get(), kKeyApplyAimpVol, 0) != 0;
+    aimpGlobalHotkey       = static_cast<WORD>(ReadInt(core, cfg.Get(), kKeyAimpGlobalHotkey, 0) & 0xFFFF);
+    systemGlobalHotkey     = static_cast<WORD>(ReadInt(core, cfg.Get(), kKeySystemGlobalHotkey, 0) & 0xFFFF);
 }
 
 void PluginConfig::Save(IAIMPCore* core) const {
@@ -83,4 +87,6 @@ void PluginConfig::Save(IAIMPCore* core) const {
     WriteInt(core, cfg.Get(), kKeyApplySpeakerVol, applySpeakerVolume ? 1 : 0);
     WriteInt(core, cfg.Get(), kKeyApplyWindowsVol, applyToWindowsEndpoint ? 1 : 0);
     WriteInt(core, cfg.Get(), kKeyApplyAimpVol, applyToAimpVolume ? 1 : 0);
+    WriteInt(core, cfg.Get(), kKeyAimpGlobalHotkey, static_cast<int>(aimpGlobalHotkey));
+    WriteInt(core, cfg.Get(), kKeySystemGlobalHotkey, static_cast<int>(systemGlobalHotkey));
 }

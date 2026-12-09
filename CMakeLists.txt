@@ -46,6 +46,8 @@ target_link_libraries(aimp_audio_switcher PRIVATE
     oleaut32
     uuid
     comctl32
+    uxtheme
+    advapi32
     user32
     gdi32
 )

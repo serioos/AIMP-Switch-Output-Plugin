@@ -5,11 +5,23 @@
 #include "apiMessages.h"
 #include "apiOptions.h"
 
+#include <commctrl.h>
 #include <algorithm>
 
 namespace {
 
 HINSTANCE g_hInstance = nullptr;
+constexpr wchar_t kHotkeyWndClass[] = L"AimpAudioSwitcherGlobalHotkeyWnd";
+constexpr int kHotkeyIdAimp = 1;
+constexpr int kHotkeyIdSystem = 2;
+
+UINT ConvertHotkeyModifiers(BYTE hotkeyFlags) {
+    UINT mods = MOD_NOREPEAT;
+    if (hotkeyFlags & HOTKEYF_SHIFT)   mods |= MOD_SHIFT;
+    if (hotkeyFlags & HOTKEYF_CONTROL) mods |= MOD_CONTROL;
+    if (hotkeyFlags & HOTKEYF_ALT)     mods |= MOD_ALT;
+    return mods;
+}
 
 class HotkeyActionEvent : public AimpUnknown<IAIMPActionEvent> {
 public:
@@ -67,10 +79,8 @@ PWCHAR WINAPI AudioSwitcherPlugin::InfoGet(int Index) {
             return const_cast<PWCHAR>(L"Toggle AIMP-only or System-wide audio output with per-device safe volume");
         case AIMP_PLUGIN_INFO_FULL_DESCRIPTION:
             return const_cast<PWCHAR>(
-                L"Adds two configurable hotkeys in AIMP Preferences -> Hotkeys -> Audio Switcher:\r\n"
-                L"1. Toggle AIMP-only audio output between Headphones and Bluetooth Speaker.\r\n"
-                L"2. Toggle System-wide audio output between Headphones and Bluetooth Speaker.\r\n"
-                L"Automatically applies your configured safe volume level before switching.");
+                L"Switches AIMP-only or System-wide audio output between Headphones and Bluetooth Speaker "
+                L"using global hotkeys that work even when AIMP is unfocused, with automatic pre-switch safe volume.");
         default:
             return nullptr;
     }
@@ -87,11 +97,15 @@ HRESULT WINAPI AudioSwitcherPlugin::Initialize(IAIMPCore* Core) {
 
     config_.Load(core_);
 
+    // Create message-only window and register system-wide Win32 global hotkeys
+    CreateHotkeyWindow();
+    ApplyGlobalHotkeys();
+
     // Register Settings page under Preferences -> Plugins -> Audio Switcher
     optionsFrame_ = new OptionsFrame(core_, this);
     core_->RegisterExtension(IID_IAIMPServiceOptionsDialog, optionsFrame_);
 
-    // Register two configurable hotkey actions under Preferences -> Hotkeys -> Audio Switcher
+    // Also register actions under Preferences -> Hotkeys -> Audio Switcher (Local & Global columns)
     RegisterHotkeyAction(
         L"aimp.audioswitcher.toggle_aimp",
         L"Toggle AIMP Output (Headphones / BT Speaker)",
@@ -105,6 +119,7 @@ HRESULT WINAPI AudioSwitcherPlugin::Initialize(IAIMPCore* Core) {
 }
 
 HRESULT WINAPI AudioSwitcherPlugin::Finalize() {
+    DestroyHotkeyWindow();
     if (optionsFrame_) {
         optionsFrame_->Release();
         optionsFrame_ = nullptr;
@@ -117,6 +132,82 @@ HRESULT WINAPI AudioSwitcherPlugin::Finalize() {
 }
 
 void WINAPI AudioSwitcherPlugin::SystemNotification(int /*NotifyID*/, IUnknown* /*Data*/) {}
+
+void AudioSwitcherPlugin::CreateHotkeyWindow() {
+    if (hotkeyHwnd_) return;
+
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = &AudioSwitcherPlugin::HotkeyWndProc;
+    wc.hInstance = g_hInstance;
+    wc.lpszClassName = kHotkeyWndClass;
+    RegisterClassExW(&wc);
+
+    hotkeyHwnd_ = CreateWindowExW(
+        0, kHotkeyWndClass, L"", 0,
+        0, 0, 0, 0,
+        HWND_MESSAGE, nullptr, g_hInstance, this);
+}
+
+void AudioSwitcherPlugin::DestroyHotkeyWindow() {
+    if (hotkeyHwnd_) {
+        UnregisterHotKey(hotkeyHwnd_, kHotkeyIdAimp);
+        UnregisterHotKey(hotkeyHwnd_, kHotkeyIdSystem);
+        DestroyWindow(hotkeyHwnd_);
+        hotkeyHwnd_ = nullptr;
+    }
+}
+
+LRESULT CALLBACK AudioSwitcherPlugin::HotkeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
+    AudioSwitcherPlugin* self = nullptr;
+    if (msg == WM_NCCREATE) {
+        auto* cs = reinterpret_cast<CREATESTRUCTW*>(lParam);
+        self = static_cast<AudioSwitcherPlugin*>(cs->lpCreateParams);
+        SetWindowLongPtrW(hwnd, GWLP_USERDATA, reinterpret_cast<LONG_PTR>(self));
+    } else {
+        self = reinterpret_cast<AudioSwitcherPlugin*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
+    }
+
+    if (msg == WM_HOTKEY && self) {
+        if (wParam == kHotkeyIdAimp) {
+            self->ToggleAimpOutput();
+            return 0;
+        }
+        if (wParam == kHotkeyIdSystem) {
+            self->ToggleSystemOutput();
+            return 0;
+        }
+    }
+    return DefWindowProcW(hwnd, msg, wParam, lParam);
+}
+
+void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk) {
+    bool aimpOk = true;
+    bool systemOk = true;
+
+    if (!hotkeyHwnd_) {
+        CreateHotkeyWindow();
+    }
+    if (hotkeyHwnd_) {
+        UnregisterHotKey(hotkeyHwnd_, kHotkeyIdAimp);
+        UnregisterHotKey(hotkeyHwnd_, kHotkeyIdSystem);
+
+        if (config_.aimpGlobalHotkey != 0) {
+            UINT vk = LOBYTE(config_.aimpGlobalHotkey);
+            UINT mods = ConvertHotkeyModifiers(HIBYTE(config_.aimpGlobalHotkey));
+            aimpOk = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdAimp, mods, vk) != FALSE);
+        }
+
+        if (config_.systemGlobalHotkey != 0) {
+            UINT vk = LOBYTE(config_.systemGlobalHotkey);
+            UINT mods = ConvertHotkeyModifiers(HIBYTE(config_.systemGlobalHotkey));
+            systemOk = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdSystem, mods, vk) != FALSE);
+        }
+    }
+
+    if (outAimpOk) *outAimpOk = aimpOk;
+    if (outSystemOk) *outSystemOk = systemOk;
+}
 
 void AudioSwitcherPlugin::RegisterHotkeyAction(
     const std::wstring& id, const std::wstring& name, bool isSystemToggle) {

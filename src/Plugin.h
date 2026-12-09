@@ -29,10 +29,17 @@ public:
     void ToggleAimpOutput();
     void ToggleSystemOutput();
 
+    // Register / re-register system-wide Win32 global hotkeys (work even when AIMP is unfocused)
+    void ApplyGlobalHotkeys(bool* outAimpOk = nullptr, bool* outSystemOk = nullptr);
+
     const PluginConfig& GetConfig() const { return config_; }
     PluginConfig& GetConfigMutable() { return config_; }
 
 private:
+    static LRESULT CALLBACK HotkeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+
+    void CreateHotkeyWindow();
+    void DestroyHotkeyWindow();
     void RegisterHotkeyAction(const std::wstring& id, const std::wstring& name, bool isSystemToggle);
     void ApplySafeVolume(const std::wstring& targetDeviceId, bool isHeadphones);
     void ShowNotification(const std::wstring& message);
@@ -40,4 +47,5 @@ private:
     IAIMPCore* core_ = nullptr;
     PluginConfig config_;
     OptionsFrame* optionsFrame_ = nullptr;
+    HWND hotkeyHwnd_ = nullptr;
 };
