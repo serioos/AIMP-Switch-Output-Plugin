@@ -347,6 +347,7 @@ void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk)
 void AudioSwitcherPlugin::ApplySafeVolume(
     const std::wstring& targetDeviceId,
     bool isHeadphones,
+    bool includeAimpVolume,
     bool* outAppliedWin,
     int* outWinVol,
     bool* outAppliedAimp,
@@ -367,7 +368,7 @@ void AudioSwitcherPlugin::ApplySafeVolume(
     }
 
     // 2. Set AIMP internal player volume (0.0f .. 1.0f) using AIMP's dedicated per-device sliders
-    if (config_.applyToAimpVolume && core_) {
+    if (includeAimpVolume && config_.applyToAimpVolume && core_) {
         aimpVol = std::clamp(
             isHeadphones ? config_.aimpHeadphonesVolume : config_.aimpSpeakerVolume, 0, 100);
         ComPtr<IAIMPServiceMessageDispatcher> dispatcher;
@@ -406,7 +407,7 @@ void AudioSwitcherPlugin::ToggleAimpOutput() {
     int winVol = 0;
     bool appliedAimp = false;
     int aimpVol = 0;
-    ApplySafeVolume(targetId, targetIsHeadphones, &appliedWin, &winVol, &appliedAimp, &aimpVol);
+    ApplySafeVolume(targetId, targetIsHeadphones, true, &appliedWin, &winVol, &appliedAimp, &aimpVol);
 
     if (AudioEngine::SetProcessOutputDevice(pid, targetId)) {
         std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
@@ -430,12 +431,12 @@ void AudioSwitcherPlugin::ToggleSystemOutput() {
     const bool targetIsHeadphones = !currentlyHeadphones;
     const std::wstring& targetId = targetIsHeadphones ? config_.headphonesDeviceId : config_.speakerDeviceId;
 
-    // Apply safe volume BEFORE switching system default endpoint (applies both Windows & AIMP internal volumes)
+    // Apply safe volume BEFORE switching system default endpoint (Windows endpoint only; leave AIMP volume untouched)
     bool appliedWin = false;
     int winVol = 0;
     bool appliedAimp = false;
     int aimpVol = 0;
-    ApplySafeVolume(targetId, targetIsHeadphones, &appliedWin, &winVol, &appliedAimp, &aimpVol);
+    ApplySafeVolume(targetId, targetIsHeadphones, false, &appliedWin, &winVol, &appliedAimp, &aimpVol);
 
     // Keep AIMP on its current playing output device:
     // - If AIMP already has a per-app device set, leave it untouched.

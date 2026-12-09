@@ -52,6 +52,7 @@ private:
     void ApplySafeVolume(
         const std::wstring& targetDeviceId,
         bool isHeadphones,
+        bool includeAimpVolume,
         bool* outAppliedWin = nullptr,
         int* outWinVol = nullptr,
         bool* outAppliedAimp = nullptr,

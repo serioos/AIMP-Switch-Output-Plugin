@@ -860,7 +860,7 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
     lblSpeakerVol_ = makeLabel(L"50%", ID_LBL_SPEAKER_VOL, SS_RIGHT);
 
     makeCheckbox(ID_CHK_AIMP_VOL, ID_LBL_CHK_AIMP_VOL,
-        L"Also set AIMP internal player volume (applies to both hotkeys)", chkAimpVol_, lblChkAimpVol_);
+        L"Also set AIMP internal player volume (applies on AIMP switch only)", chkAimpVol_, lblChkAimpVol_);
 
     lblAimpHeadphonesVolText_ = makeLabel(L"Headphones (AIMP):", ID_LBL_AIMP_HEADPHONES_TEXT);
     sliderAimpHeadphonesVol_ = makeSlider(ID_SLD_AIMP_HEADPHONES_VOL);

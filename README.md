@@ -4,7 +4,7 @@ Native C++ AIMP plugin for Windows 11 that adds two global hotkeys (working even
 
 1. **Toggle AIMP-Only Output** — Switches audio output for **only AIMP** between your Headphones and Bluetooth Speaker using Windows 11's per-app audio routing (`Windows.Media.Internal.AudioPolicyConfig`).
 2. **Toggle System Output (Excluding AIMP)** — Switches **all other Windows system audio** between your Headphones and Bluetooth Speaker (`IPolicyConfig::SetDefaultEndpoint`) while keeping AIMP's current playing output device untouched.
-3. **Ear-Safe Volume Protection (Windows + AIMP)** — Applies your configured Windows device master volume and dedicated AIMP internal player volume (separate Headphones and Bluetooth Speaker sliders, applied on both hotkeys) **before** switching output.
+3. **Ear-Safe Volume Protection (Windows + AIMP)** — Applies your configured Windows device master volume and dedicated AIMP internal player volume (separate Headphones and Bluetooth Speaker sliders, applied on AIMP switch only) **before** switching output.
 4. **AIMP-Matched Settings UI** — Automatically detects AIMP's Preferences background color and dark/light theme with DPI scaling and theme-aware custom hotkey boxes.
 
 ---
