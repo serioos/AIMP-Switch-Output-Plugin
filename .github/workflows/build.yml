@@ -1,97 +1,138 @@
-name: Build Audio Output Switcher (Windows x64)
+name: Build AIMP Audio Switcher
 
 on:
   push:
-    branches: ["**"]
-    tags: ["v*"]
+    branches: [ main, master ]
+    tags: [ 'v*' ]
   pull_request:
+    branches: [ main, master ]
   workflow_dispatch:
+    inputs:
+      aimp_sdk_url:
+        description: 'Optional direct URL to AIMP SDK .zip (leave blank to use committed sdk/ folder or auto-fetch from aimp.ru)'
+        required: false
+        default: ''
 
 permissions:
-  contents: read
-
-concurrency:
-  group: audio-output-switcher-${{ github.ref }}
-  cancel-in-progress: true
+  contents: write
 
 jobs:
-  build-windows-x64:
-    name: Compile AIMP plugin and Windows helper
-    runs-on: ubuntu-24.04
-    timeout-minutes: 20
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: windows-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x64
+            cmake_arch: x64
+          - arch: x86
+            cmake_arch: Win32
 
     steps:
-      - name: Check out source
-        uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - name: Check source safety invariants
-        shell: bash
-        run: bash tests/source-safety-check.sh
-
-      - name: Install MinGW-w64 and packaging tools
-        run: |
-          sudo apt-get update
-          sudo apt-get install --yes --no-install-recommends \
-            ca-certificates curl file unzip zip \
-            binutils-mingw-w64-x86-64 \
-            g++-mingw-w64-x86-64-posix
-
-      - name: Download and verify official AIMP SDK v5.40
-        shell: bash
+      - name: Prepare AIMP SDK headers
+        shell: pwsh
         env:
-          AIMP_SDK_URL: https://aimp.ru/?do=download.file&id=15
-          AIMP_SDK_SHA256: 5ecf7225f522a4c2de45b7b958d0edb4363b218caccfd141289bd5e675bb50d1
+          INPUT_SDK_URL: ${{ github.event.inputs.aimp_sdk_url }}
+          VAR_SDK_URL: ${{ vars.AIMP_SDK_URL }}
         run: |
-          set -euo pipefail
-          archive="$RUNNER_TEMP/aimp-sdk-v5.40.zip"
-          sdk_root="$RUNNER_TEMP/aimp-sdk-v5.40"
-          curl --fail --location --retry 4 --retry-all-errors \
-            --user-agent "GitHub Actions Audio Output Switcher build" \
-            "$AIMP_SDK_URL" --output "$archive"
-          echo "$AIMP_SDK_SHA256  $archive" | sha256sum --check
-          mkdir -p "$sdk_root"
-          unzip -q "$archive" -d "$sdk_root"
-          sdk_cpp="$(find "$sdk_root" -type f -name apiCore.h -printf '%h\n' -quit)"
-          if [[ -z "$sdk_cpp" ]]; then
-            echo "ERROR: apiCore.h was not found in the verified SDK archive." >&2
-            find "$sdk_root" -maxdepth 5 -type f | head -100 >&2
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path "sdk\apiPlugin.h") {
+            Write-Host "Using AIMP SDK headers found in sdk\."
+            exit 0
+          }
+
+          $sdkUrl = if ($env:INPUT_SDK_URL) { $env:INPUT_SDK_URL } elseif ($env:VAR_SDK_URL) { $env:VAR_SDK_URL } else { "" }
+
+          if (-not $sdkUrl) {
+            Write-Host "sdk\apiPlugin.h not committed. Attempting to locate official AIMP SDK download link from aimp.ru..."
+            try {
+              $page = Invoke-WebRequest -Uri "https://aimp.ru/?do=download&os=windows&cat=sdk" -UseBasicParsing -TimeoutSec 30
+              $match = [regex]::Match($page.Content, 'https?://[^"''\s<>]+aimp_sdk[^"''\s<>]*\.zip', 'IgnoreCase')
+              if ($match.Success) {
+                $sdkUrl = $match.Value
+              } else {
+                $relMatch = [regex]::Match($page.Content, 'href="(\?do=download\.file&amp;id=\d+[^"]*)"', 'IgnoreCase')
+                if ($relMatch.Success) {
+                  $sdkUrl = "https://aimp.ru/" + ($relMatch.Groups[1].Value -replace '&amp;', '&')
+                }
+              }
+            } catch {
+              Write-Warning "Could not query aimp.ru automatically: $_"
+            }
+          }
+
+          if (-not $sdkUrl) {
+            Write-Error @"
+          AIMP SDK C++ headers (sdk\apiPlugin.h) were not found and could not be auto-fetched.
+          Fix this in one of two ways:
+            1. Download the official AIMP SDK from https://aimp.ru/?do=download&os=windows&cat=sdk
+               and commit the files from Sources\Cpp\ into the repo's sdk\ folder.
+            2. Set a repository variable AIMP_SDK_URL (or pass aimp_sdk_url via Run workflow)
+               pointing to a direct AIMP SDK .zip archive.
+          "@
             exit 1
-          fi
-          echo "AIMP_SDK_CPP=$sdk_cpp" >> "$GITHUB_ENV"
-          echo "Using AIMP SDK headers from: $sdk_cpp"
+          }
 
-      - name: Build DLL and helper EXE
-        shell: bash
+          Write-Host "Downloading AIMP SDK from: $sdkUrl"
+          $zipPath = Join-Path $env:RUNNER_TEMP "aimp_sdk.zip"
+          $extractDir = Join-Path $env:RUNNER_TEMP "aimp_sdk_extracted"
+          Invoke-WebRequest -Uri $sdkUrl -OutFile $zipPath -UseBasicParsing -MaximumRedirection 10
+          Expand-Archive -Path $zipPath -DestinationPath $extractDir -Force
+
+          $apiPlugin = Get-ChildItem -Path $extractDir -Filter "apiPlugin.h" -Recurse | Select-Object -First 1
+          if (-not $apiPlugin) {
+            Write-Error "Downloaded archive did not contain apiPlugin.h."
+            exit 1
+          }
+
+          New-Item -ItemType Directory -Path "sdk" -Force | Out-Null
+          Copy-Item -Path (Join-Path $apiPlugin.Directory.FullName "*") -Destination "sdk" -Recurse -Force
+          Write-Host "Extracted AIMP SDK C++ headers from $($apiPlugin.Directory.FullName) to sdk\."
+
+      - name: Configure CMake (${{ matrix.arch }})
+        shell: pwsh
         run: |
-          set -euo pipefail
-          bash source/build.sh "$AIMP_SDK_CPP" "$PWD/build"
-          x86_64-w64-mingw32-objdump -f build/AudioOutputSwitcher.dll
-          x86_64-w64-mingw32-objdump -f build/OutputSwitcherHelper.exe
-          file build/AudioOutputSwitcher.dll build/OutputSwitcherHelper.exe
+          cmake -S . -B "build-${{ matrix.arch }}" -A "${{ matrix.cmake_arch }}" -DAIMP_SDK_DIR="$PWD\sdk"
 
-      - name: Assemble installable plugin folder
-        shell: bash
+      - name: Build Release DLL (${{ matrix.arch }})
+        shell: pwsh
         run: |
-          set -euo pipefail
-          folder="$PWD/dist/AudioOutputSwitcher"
-          mkdir -p "$folder"
-          install -m 0644 build/AudioOutputSwitcher.dll "$folder/AudioOutputSwitcher.dll"
-          install -m 0644 build/OutputSwitcherHelper.exe "$folder/OutputSwitcherHelper.exe"
-          cp README.md "$folder/README.txt"
-          cp LICENSE "$folder/LICENSE.txt"
-          (
-            cd dist
-            zip -qr AudioOutputSwitcher-windows-x64.zip AudioOutputSwitcher
-          )
+          cmake --build "build-${{ matrix.arch }}" --config Release
 
-      - name: Upload build artifacts
-        uses: actions/upload-artifact@v7
+      - name: Stage release package (${{ matrix.arch }})
+        shell: pwsh
+        run: |
+          $stageRoot = "dist\${{ matrix.arch }}\aimp_audio_switcher"
+          New-Item -ItemType Directory -Path $stageRoot -Force | Out-Null
+          Copy-Item "build-${{ matrix.arch }}\Release\aimp_audio_switcher.dll" -Destination $stageRoot
+          Copy-Item "README.md" -Destination "dist\${{ matrix.arch }}\"
+          Compress-Archive -Path "dist\${{ matrix.arch }}\*" -DestinationPath "dist\aimp_audio_switcher-${{ matrix.arch }}.zip" -Force
+
+      - name: Upload artifact (${{ matrix.arch }})
+        uses: actions/upload-artifact@v4
         with:
-          name: AudioOutputSwitcher-windows-x64
-          path: |
-            build/AudioOutputSwitcher.dll
-            build/OutputSwitcherHelper.exe
-            dist/AudioOutputSwitcher-windows-x64.zip
+          name: aimp_audio_switcher-${{ matrix.arch }}
+          path: dist/aimp_audio_switcher-${{ matrix.arch }}.zip
           if-no-files-found: error
-          compression-level: 9
-          retention-days: 30
+
+  release:
+    name: Create GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Publish Release
+        uses: softprops/action-gh-release@v2
+        with:
+          files: artifacts/*.zip
+          generate_release_notes: true

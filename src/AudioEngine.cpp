@@ -1,0 +1,342 @@
+#include "AudioEngine.h"
+#include "AimpHelpers.h"
+
+#include <mmdeviceapi.h>
+#include <endpointvolume.h>
+#include <audiopolicy.h>
+#include <algorithm>
+#include <cwctype>
+
+namespace {
+
+// PKEY_Device_FriendlyName: {a45c254e-df1c-4efd-8020-67d146a850e0}, 14
+constexpr PROPERTYKEY kPkeyDeviceFriendlyName = {
+    { 0xa45c254e, 0xdf1c, 0x4efd, { 0x80, 0x20, 0x67, 0xd1, 0x46, 0xa8, 0x50, 0xe0 } },
+    14
+};
+
+// Render device interface class GUID used by Windows AudioPolicyConfig
+constexpr wchar_t kRenderInterfaceGuid[] = L"{e6327cad-dcec-4949-ae8a-991e976a79d2}";
+
+// Undocumented IPolicyConfig for system-wide default endpoint switching (Windows 7 - Windows 11)
+constexpr CLSID kClsidPolicyConfigClient = {
+    0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 }
+};
+constexpr IID kIidPolicyConfig = {
+    0xf8679f50, 0x850a, 0x41cf, { 0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8 }
+};
+
+struct IPolicyConfig : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+// Minimal WinRT HSTRING / IInspectable definitions so we don't depend on C++/WinRT headers
+using HSTRING_LOCAL = void*;
+
+struct IInspectableLocal : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetIids(ULONG*, IID**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetRuntimeClassName(HSTRING_LOCAL*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetTrustLevel(int*) = 0;
+};
+
+// Windows 11 (21H2+, build 21390+): {ab3d4648-e242-459f-b02f-541c70306324}
+constexpr IID kIidAudioPolicyConfig21H2 = {
+    0xab3d4648, 0xe242, 0x459f, { 0xb0, 0x2f, 0x54, 0x1c, 0x70, 0x30, 0x63, 0x24 }
+};
+// Windows 10 (1803 - 21H1) fallback: {2a59116d-6c4f-45e0-a74f-707e3fef9258}
+constexpr IID kIidAudioPolicyConfigDownlevel = {
+    0x2a59116d, 0x6c4f, 0x45e0, { 0xa7, 0x4f, 0x70, 0x7e, 0x3f, 0xef, 0x92, 0x58 }
+};
+
+// VTable matches Windows.Media.Internal.AudioPolicyConfig (slots 25-27)
+struct IAudioPolicyConfigFactory : public IInspectableLocal {
+    virtual HRESULT STDMETHODCALLTYPE Reserved01() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved02() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved03() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved04() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved05() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved06() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved07() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved08() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved09() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved10() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved11() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved12() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved13() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved14() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved15() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved16() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved17() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved18() = 0;
+    virtual HRESULT STDMETHODCALLTYPE Reserved19() = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPersistedDefaultAudioEndpoint(
+        UINT32 processId, EDataFlow flow, ERole role, HSTRING_LOCAL deviceId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPersistedDefaultAudioEndpoint(
+        UINT32 processId, EDataFlow flow, ERole role, HSTRING_LOCAL* deviceId) = 0;
+    virtual HRESULT STDMETHODCALLTYPE ClearAllPersistedApplicationDefaultEndpoints() = 0;
+};
+
+struct ComScope {
+    bool shouldUninit = false;
+    ComScope() {
+        HRESULT hr = CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
+        shouldUninit = (hr == S_OK || hr == S_FALSE);
+    }
+    ~ComScope() {
+        if (shouldUninit) CoUninitialize();
+    }
+};
+
+struct WinRtApi {
+    using FnRoGetActivationFactory = HRESULT(WINAPI*)(HSTRING_LOCAL, REFIID, void**);
+    using FnWindowsCreateString = HRESULT(WINAPI*)(LPCWSTR, UINT32, HSTRING_LOCAL*);
+    using FnWindowsDeleteString = HRESULT(WINAPI*)(HSTRING_LOCAL);
+    using FnWindowsGetStringRawBuffer = LPCWSTR(WINAPI*)(HSTRING_LOCAL, UINT32*);
+
+    HMODULE combase = nullptr;
+    FnRoGetActivationFactory roGetActivationFactory = nullptr;
+    FnWindowsCreateString createString = nullptr;
+    FnWindowsDeleteString deleteString = nullptr;
+    FnWindowsGetStringRawBuffer getStringRawBuffer = nullptr;
+
+    bool Load() {
+        combase = GetModuleHandleW(L"combase.dll");
+        if (!combase) combase = LoadLibraryW(L"combase.dll");
+        if (!combase) return false;
+
+        roGetActivationFactory = reinterpret_cast<FnRoGetActivationFactory>(
+            GetProcAddress(combase, "RoGetActivationFactory"));
+        createString = reinterpret_cast<FnWindowsCreateString>(
+            GetProcAddress(combase, "WindowsCreateString"));
+        deleteString = reinterpret_cast<FnWindowsDeleteString>(
+            GetProcAddress(combase, "WindowsDeleteString"));
+        getStringRawBuffer = reinterpret_cast<FnWindowsGetStringRawBuffer>(
+            GetProcAddress(combase, "WindowsGetStringRawBuffer"));
+
+        return roGetActivationFactory && createString && deleteString && getStringRawBuffer;
+    }
+};
+
+bool CreateAudioPolicyConfig(WinRtApi& api, ComPtr<IAudioPolicyConfigFactory>& outFactory) {
+    if (!api.Load()) return false;
+
+    const wchar_t* className = L"Windows.Media.Internal.AudioPolicyConfig";
+    HSTRING_LOCAL hClass = nullptr;
+    if (FAILED(api.createString(className, static_cast<UINT32>(wcslen(className)), &hClass))) {
+        return false;
+    }
+
+    HRESULT hr = api.roGetActivationFactory(hClass, kIidAudioPolicyConfig21H2, outFactory.PutVoid());
+    if (FAILED(hr) || !outFactory) {
+        hr = api.roGetActivationFactory(hClass, kIidAudioPolicyConfigDownlevel, outFactory.PutVoid());
+    }
+
+    api.deleteString(hClass);
+    return SUCCEEDED(hr) && static_cast<bool>(outFactory);
+}
+
+std::wstring ToLower(std::wstring s) {
+    std::transform(s.begin(), s.end(), s.begin(),
+        [](wchar_t c) { return static_cast<wchar_t>(std::towlower(c)); });
+    return s;
+}
+
+std::wstring ReadDeviceFriendlyName(IMMDevice* device) {
+    if (!device) return L"";
+    ComPtr<IPropertyStore> store;
+    if (FAILED(device->OpenPropertyStore(STGM_READ, store.Put())) || !store) {
+        return L"";
+    }
+    PROPVARIANT var;
+    PropVariantInit(&var);
+    std::wstring name;
+    if (SUCCEEDED(store->GetValue(kPkeyDeviceFriendlyName, &var))) {
+        if (var.vt == VT_LPWSTR && var.pwszVal) {
+            name = var.pwszVal;
+        }
+        PropVariantClear(&var);
+    }
+    return name;
+}
+
+} // namespace
+
+std::vector<AudioDeviceInfo> AudioEngine::EnumerateOutputDevices() {
+    ComScope com;
+    std::vector<AudioDeviceInfo> devices;
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    HRESULT hr = CoCreateInstance(
+        __uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+        __uuidof(IMMDeviceEnumerator), enumerator.PutVoid());
+    if (FAILED(hr) || !enumerator) return devices;
+
+    ComPtr<IMMDeviceCollection> collection;
+    hr = enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE, collection.Put());
+    if (FAILED(hr) || !collection) return devices;
+
+    UINT count = 0;
+    if (FAILED(collection->GetCount(&count))) return devices;
+
+    devices.reserve(count);
+    for (UINT i = 0; i < count; ++i) {
+        ComPtr<IMMDevice> dev;
+        if (FAILED(collection->Item(i, dev.Put())) || !dev) continue;
+
+        LPWSTR rawId = nullptr;
+        if (FAILED(dev->GetId(&rawId)) || !rawId) continue;
+
+        AudioDeviceInfo info;
+        info.id = rawId;
+        CoTaskMemFree(rawId);
+
+        info.friendlyName = ReadDeviceFriendlyName(dev.Get());
+        if (info.friendlyName.empty()) {
+            info.friendlyName = info.id;
+        }
+        devices.push_back(std::move(info));
+    }
+
+    return devices;
+}
+
+std::wstring AudioEngine::GetSystemDefaultDeviceId() {
+    ComScope com;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), enumerator.PutVoid())) || !enumerator) {
+        return L"";
+    }
+
+    ComPtr<IMMDevice> dev;
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, dev.Put())) || !dev) {
+        return L"";
+    }
+
+    LPWSTR rawId = nullptr;
+    if (FAILED(dev->GetId(&rawId)) || !rawId) return L"";
+    std::wstring result(rawId);
+    CoTaskMemFree(rawId);
+    return result;
+}
+
+bool AudioEngine::SetSystemDefaultDevice(const std::wstring& deviceId) {
+    if (deviceId.empty()) return false;
+    ComScope com;
+
+    ComPtr<IPolicyConfig> policy;
+    HRESULT hr = CoCreateInstance(
+        kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+        kIidPolicyConfig, policy.PutVoid());
+    if (FAILED(hr) || !policy) return false;
+
+    HRESULT hr1 = policy->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+    HRESULT hr2 = policy->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+    HRESULT hr3 = policy->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+
+    return SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
+}
+
+std::wstring AudioEngine::GetProcessOutputDeviceId(DWORD processId) {
+    ComScope com;
+    WinRtApi api;
+    ComPtr<IAudioPolicyConfigFactory> factory;
+    if (!CreateAudioPolicyConfig(api, factory)) return L"";
+
+    HSTRING_LOCAL hResult = nullptr;
+    HRESULT hr = factory->GetPersistedDefaultAudioEndpoint(processId, eRender, eMultimedia, &hResult);
+    if (FAILED(hr) || !hResult) {
+        hr = factory->GetPersistedDefaultAudioEndpoint(processId, eRender, eConsole, &hResult);
+    }
+    if (FAILED(hr) || !hResult) return L"";
+
+    UINT32 len = 0;
+    LPCWSTR buf = api.getStringRawBuffer(hResult, &len);
+    std::wstring out = (buf && len > 0) ? std::wstring(buf, len) : L"";
+    api.deleteString(hResult);
+    return out;
+}
+
+bool AudioEngine::SetProcessOutputDevice(DWORD processId, const std::wstring& deviceId) {
+    ComScope com;
+    WinRtApi api;
+    ComPtr<IAudioPolicyConfigFactory> factory;
+    if (!CreateAudioPolicyConfig(api, factory)) return false;
+
+    HSTRING_LOCAL hDevice = nullptr;
+    if (!deviceId.empty()) {
+        std::wstring fullPath = L"\\\\?\\SWD#MMDEVAPI#" + deviceId + L"#" + kRenderInterfaceGuid;
+        if (FAILED(api.createString(fullPath.c_str(), static_cast<UINT32>(fullPath.size()), &hDevice))) {
+            return false;
+        }
+    }
+
+    HRESULT hr1 = factory->SetPersistedDefaultAudioEndpoint(processId, eRender, eConsole, hDevice);
+    HRESULT hr2 = factory->SetPersistedDefaultAudioEndpoint(processId, eRender, eMultimedia, hDevice);
+    HRESULT hr3 = factory->SetPersistedDefaultAudioEndpoint(processId, eRender, eCommunications, hDevice);
+
+    if (hDevice) {
+        api.deleteString(hDevice);
+    }
+    return SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
+}
+
+bool AudioEngine::SetDeviceVolumePercent(const std::wstring& deviceId, int volumePercent) {
+    if (deviceId.empty()) return false;
+    volumePercent = std::clamp(volumePercent, 0, 100);
+
+    ComScope com;
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), enumerator.PutVoid())) || !enumerator) {
+        return false;
+    }
+
+    ComPtr<IMMDevice> dev;
+    if (FAILED(enumerator->GetDevice(deviceId.c_str(), dev.Put())) || !dev) {
+        return false;
+    }
+
+    ComPtr<IAudioEndpointVolume> endpointVol;
+    if (FAILED(dev->Activate(__uuidof(IAudioEndpointVolume), CLSCTX_ALL, nullptr, endpointVol.PutVoid())) || !endpointVol) {
+        return false;
+    }
+
+    float scalar = static_cast<float>(volumePercent) / 100.0f;
+    return SUCCEEDED(endpointVol->SetMasterVolumeLevelScalar(scalar, nullptr));
+}
+
+std::wstring AudioEngine::GetDeviceFriendlyName(const std::wstring& deviceId) {
+    if (deviceId.empty()) return L"";
+    ComScope com;
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), enumerator.PutVoid())) || !enumerator) {
+        return L"";
+    }
+
+    ComPtr<IMMDevice> dev;
+    if (FAILED(enumerator->GetDevice(deviceId.c_str(), dev.Put())) || !dev) {
+        return L"";
+    }
+    return ReadDeviceFriendlyName(dev.Get());
+}
+
+bool AudioEngine::DeviceIdMatches(const std::wstring& candidate, const std::wstring& targetId) {
+    if (candidate.empty() || targetId.empty()) return false;
+    std::wstring c = ToLower(candidate);
+    std::wstring t = ToLower(targetId);
+    return c == t || c.find(t) != std::wstring::npos;
+}

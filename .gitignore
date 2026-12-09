@@ -1,4 +1,10 @@
 build/
+build-x64/
+build-x86/
 dist/
-*.dll
-*.exe
+out/
+.vs/
+*.user
+*.suo
+*.pdb
+*.ilk
