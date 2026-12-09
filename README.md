@@ -60,6 +60,12 @@ bash source/build.sh /path/to/AIMP-SDK/Source/Cpp ./build
 
 The script expects the directory that directly contains `apiCore.h`.
 
+The native COM calls in `src/OutputSwitcher.cpp` use typed `T**` out-parameters
+for AIMP configuration strings and Windows audio endpoint interfaces. Generic
+`void**` output pointers are retained only for APIs whose declarations require
+`void**` (for example `CoCreateInstance`, `QueryInterface`, and AIMP object
+creation / object retrieval).
+
 ## Safety behavior
 
 - No volume or mute APIs are called.

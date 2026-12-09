@@ -114,7 +114,7 @@ std::wstring ConfigString(const wchar_t* name) {
     if (!g.config) return {};
     auto key = MakeAimpString(name);
     ComPtr<IAIMPString> value;
-    if (key && SUCCEEDED(g.config->GetValueAsString(key.get(), value.put_void())) && value)
+    if (key && SUCCEEDED(g.config->GetValueAsString(key.get(), value.put())) && value)
         return ToWide(value.get());
     return {};
 }
@@ -198,20 +198,20 @@ std::vector<WindowsDevice> AvailableWindowsOutputs() {
         return devices;
     ComPtr<IMMDeviceCollection> collection;
     if (FAILED(enumerator->EnumAudioEndpoints(eRender, DEVICE_STATE_ACTIVE,
-                                               collection.put_void())) || !collection)
+                                               collection.put())) || !collection)
         return devices;
     UINT count = 0;
     if (FAILED(collection->GetCount(&count))) return devices;
     for (UINT i = 0; i < count; ++i) {
         ComPtr<IMMDevice> device;
-        if (FAILED(collection->Item(i, device.put_void())) || !device) continue;
+        if (FAILED(collection->Item(i, device.put())) || !device) continue;
         LPWSTR rawId = nullptr;
         if (FAILED(device->GetId(&rawId)) || !rawId) continue;
         WindowsDevice item;
         item.id = rawId;
         CoTaskMemFree(rawId);
         ComPtr<IPropertyStore> properties;
-        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.put_void())) && properties) {
+        if (SUCCEEDED(device->OpenPropertyStore(STGM_READ, properties.put())) && properties) {
             PROPVARIANT value;
             PropVariantInit(&value);
             if (SUCCEEDED(properties->GetValue(kPkeyDeviceFriendlyName, &value)) &&
@@ -231,7 +231,7 @@ std::wstring DefaultWindowsOutputId() {
                                 __uuidof(IMMDeviceEnumerator), enumerator.put_void())) || !enumerator)
         return {};
     ComPtr<IMMDevice> device;
-    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put_void())) || !device)
+    if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, device.put())) || !device)
         return {};
     LPWSTR rawId = nullptr;
     if (FAILED(device->GetId(&rawId)) || !rawId) return {};
