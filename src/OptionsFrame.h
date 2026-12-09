@@ -22,13 +22,22 @@ public:
     void WINAPI DestroyFrame() override;
     void WINAPI Notification(int ID) override;
 
+    // Theme/font accessors for custom child hotkey boxes
+    HFONT GetUiFont() const { return font_; }
+    HBRUSH GetInputBgBrush() const { return inputBgBrush_; }
+    COLORREF GetInputBgColor() const { return inputBgColor_; }
+    COLORREF GetTextColor() const { return textColor_; }
+    COLORREF GetMutedTextColor() const { return mutedTextColor_; }
+    COLORREF GetDividerColor() const { return dividerColor_; }
+    int Scale(int px) const;
+
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
     LRESULT HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
 
     void DetectTheme(HWND parentWnd);
     void ApplyThemeToControl(HWND ctrl, bool isCombo = false);
-    int Scale(int px) const;
+    HWND CreateHotkeyBox(int id, HINSTANCE hInst);
 
     void PopulateDevices();
     void LoadFromConfig();
@@ -36,7 +45,8 @@ private:
     void NotifyModified();
     void UpdateVolumeLabels();
     void UpdateHotkeyStatus(bool aimpOk, bool systemOk);
-    void LayoutControls(int clientWidth);
+    void LayoutControls(int clientWidth, int clientHeight);
+    void UpdateScrollBar(int clientHeight);
 
     IAIMPCore* core_ = nullptr;
     AudioSwitcherPlugin* plugin_ = nullptr;
@@ -57,6 +67,10 @@ private:
 
     bool loading_ = false;
 
+    // Vertical scroll state (activates automatically if dialog height < content height)
+    int scrollY_ = 0;
+    int contentHeight_ = 0;
+
     // Section Y coordinates for painting crisp AIMP-style divider lines
     int secDevicesY_ = 0;
     int secVolumeY_ = 0;
@@ -68,7 +82,10 @@ private:
     HWND lblSpeaker_ = nullptr;
     HWND comboSpeaker_ = nullptr;
 
-    // Safe volume
+    // Safe volume — Windows endpoint master volume
+    HWND chkWinVol_ = nullptr;
+    HWND lblChkWinVol_ = nullptr;
+
     HWND chkHeadphonesVol_ = nullptr;
     HWND lblChkHeadphonesVol_ = nullptr;
     HWND sliderHeadphonesVol_ = nullptr;
@@ -79,10 +96,17 @@ private:
     HWND sliderSpeakerVol_ = nullptr;
     HWND lblSpeakerVol_ = nullptr;
 
-    HWND chkWinVol_ = nullptr;
-    HWND lblChkWinVol_ = nullptr;
+    // Safe volume — AIMP internal player volume
     HWND chkAimpVol_ = nullptr;
     HWND lblChkAimpVol_ = nullptr;
+
+    HWND lblAimpHeadphonesVolText_ = nullptr;
+    HWND sliderAimpHeadphonesVol_ = nullptr;
+    HWND lblAimpHeadphonesVol_ = nullptr;
+
+    HWND lblAimpSpeakerVolText_ = nullptr;
+    HWND sliderAimpSpeakerVol_ = nullptr;
+    HWND lblAimpSpeakerVol_ = nullptr;
 
     // Global hotkeys (work even when AIMP is unfocused)
     HWND lblHkAimp_ = nullptr;

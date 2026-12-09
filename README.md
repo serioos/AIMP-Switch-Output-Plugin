@@ -1,11 +1,11 @@
 # Audio Switcher — AIMP Plugin for Windows 11
 
-Native C++ AIMP plugin for Windows 11 that adds two global hotkeys (working even when AIMP is unfocused or minimized) with automatic per-device safe volume control:
+Native C++ AIMP plugin for Windows 11 that adds two global hotkeys (working even when AIMP is unfocused or minimized) with independent Windows and AIMP internal safe volume control:
 
 1. **Toggle AIMP-Only Output** — Switches audio output for **only AIMP** between your Headphones and Bluetooth Speaker using Windows 11's per-app audio routing (`Windows.Media.Internal.AudioPolicyConfig`).
-2. **Toggle System-Wide Output** — Switches **all Windows system audio** between your Headphones and Bluetooth Speaker (`IPolicyConfig::SetDefaultEndpoint`), and clears AIMP's per-app override so AIMP follows the new system default.
-3. **Ear-Safe Volume Protection** — Applies your configured target volume (0–100%) to the destination device **before** switching output, preventing sudden loud blasts.
-4. **AIMP-Matched Settings UI** — Automatically detects AIMP's Preferences background color and dark/light theme with DPI scaling.
+2. **Toggle System Output (Excluding AIMP)** — Switches **all other Windows system audio** between your Headphones and Bluetooth Speaker (`IPolicyConfig::SetDefaultEndpoint`) while keeping AIMP's current playing output device untouched.
+3. **Ear-Safe Volume Protection (Windows + AIMP)** — Applies your configured Windows device master volume and dedicated AIMP internal player volume (separate Headphones and Bluetooth Speaker sliders, applied on both hotkeys) **before** switching output.
+4. **AIMP-Matched Settings UI** — Automatically detects AIMP's Preferences background color and dark/light theme with DPI scaling and theme-aware custom hotkey boxes.
 
 ---
 
@@ -42,7 +42,7 @@ This repository includes `.github/workflows/build.yml`, which automatically comp
 3. **Important for AIMP-only switching**: In **Preferences → Playback**, keep AIMP's output device set to **WASAPI: Windows Default** (the default on Windows 11). If AIMP is hardcoded to a specific hardware device, Windows per-app routing cannot redirect it.
 4. Open **Preferences → Plugins → Audio Switcher**:
    - Select your **Headphones (Device A)** and **Bluetooth Speaker (Device B)**.
-   - Set your safe volume levels for each device (e.g., `25%` / `50%`).
+   - Set your Windows master safe volume levels and your dedicated AIMP internal player volume levels for Headphones and Bluetooth Speaker.
    - Under **Global Hotkeys (Works Anywhere)**, click each hotkey box and press your preferred key combo (e.g., `Ctrl+Alt+1` and `Ctrl+Alt+2`). These use native Windows `RegisterHotKey` so they work even when AIMP is unfocused or minimized.
    - Click **Apply**.
    - *(Optional)* You can also bind them in **Preferences → Hotkeys → Audio Switcher** — if you use AIMP's Hotkeys table instead, be sure to assign them in the **Global** column rather than **Local** (and clear the built-in hotkey boxes above to avoid double-triggering).

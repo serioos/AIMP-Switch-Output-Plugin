@@ -41,7 +41,13 @@ private:
     void CreateHotkeyWindow();
     void DestroyHotkeyWindow();
     void RegisterHotkeyAction(const std::wstring& id, const std::wstring& name, bool isSystemToggle);
-    void ApplySafeVolume(const std::wstring& targetDeviceId, bool isHeadphones);
+    void ApplySafeVolume(
+        const std::wstring& targetDeviceId,
+        bool isHeadphones,
+        bool* outAppliedWin = nullptr,
+        int* outWinVol = nullptr,
+        bool* outAppliedAimp = nullptr,
+        int* outAimpVol = nullptr);
     void ShowNotification(const std::wstring& message);
 
     IAIMPCore* core_ = nullptr;

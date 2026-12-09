@@ -8,8 +8,13 @@ struct PluginConfig {
     std::wstring headphonesDeviceId;
     std::wstring speakerDeviceId;
 
-    int headphonesVolume = 25;         // 0..100%
-    int speakerVolume = 50;            // 0..100%
+    // Windows endpoint master volume (0..100%)
+    int headphonesVolume = 25;
+    int speakerVolume = 50;
+
+    // AIMP internal player volume (0..100%)
+    int aimpHeadphonesVolume = 25;
+    int aimpSpeakerVolume = 50;
 
     bool applyHeadphonesVolume = true;
     bool applySpeakerVolume = true;

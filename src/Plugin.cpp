@@ -23,6 +23,19 @@ UINT ConvertHotkeyModifiers(BYTE hotkeyFlags) {
     return mods;
 }
 
+std::wstring FormatVolumeSuffix(bool appliedWin, int winVol, bool appliedAimp, int aimpVol) {
+    if (appliedWin && appliedAimp) {
+        return L" (Win " + std::to_wstring(winVol) + L"%, AIMP " + std::to_wstring(aimpVol) + L"%)";
+    }
+    if (appliedWin) {
+        return L" (Win " + std::to_wstring(winVol) + L"%)";
+    }
+    if (appliedAimp) {
+        return L" (AIMP " + std::to_wstring(aimpVol) + L"%)";
+    }
+    return L"";
+}
+
 class HotkeyActionEvent : public AimpUnknown<IAIMPActionEvent> {
 public:
     HotkeyActionEvent(AudioSwitcherPlugin* plugin, bool isSystemToggle)
@@ -79,8 +92,8 @@ PWCHAR WINAPI AudioSwitcherPlugin::InfoGet(int Index) {
             return const_cast<PWCHAR>(L"Toggle AIMP-only or System-wide audio output with per-device safe volume");
         case AIMP_PLUGIN_INFO_FULL_DESCRIPTION:
             return const_cast<PWCHAR>(
-                L"Switches AIMP-only or System-wide audio output between Headphones and Bluetooth Speaker "
-                L"using global hotkeys that work even when AIMP is unfocused, with automatic pre-switch safe volume.");
+                L"Switches AIMP-only or System-wide (excluding AIMP) audio output between Headphones and Bluetooth Speaker "
+                L"using global hotkeys that work even when AIMP is unfocused, with automatic Windows and AIMP safe volume.");
         default:
             return nullptr;
     }
@@ -112,7 +125,7 @@ HRESULT WINAPI AudioSwitcherPlugin::Initialize(IAIMPCore* Core) {
         false);
     RegisterHotkeyAction(
         L"aimp.audioswitcher.toggle_system",
-        L"Toggle System Output (Headphones / BT Speaker)",
+        L"Toggle System Output Excluding AIMP (Headphones / BT Speaker)",
         true);
 
     return S_OK;
@@ -233,26 +246,45 @@ void AudioSwitcherPlugin::RegisterHotkeyAction(
     core_->RegisterExtension(IID_IAIMPServiceActionManager, action.Get());
 }
 
-void AudioSwitcherPlugin::ApplySafeVolume(const std::wstring& targetDeviceId, bool isHeadphones) {
-    const bool enabled = isHeadphones ? config_.applyHeadphonesVolume : config_.applySpeakerVolume;
-    if (!enabled) return;
-
-    const int volPercent = std::clamp(
-        isHeadphones ? config_.headphonesVolume : config_.speakerVolume, 0, 100);
+void AudioSwitcherPlugin::ApplySafeVolume(
+    const std::wstring& targetDeviceId,
+    bool isHeadphones,
+    bool* outAppliedWin,
+    int* outWinVol,
+    bool* outAppliedAimp,
+    int* outAimpVol) {
+    bool appliedWin = false;
+    int winVol = 0;
+    bool appliedAimp = false;
+    int aimpVol = 0;
 
     // 1. Set Windows device endpoint master volume BEFORE switching output
-    if (config_.applyToWindowsEndpoint) {
-        AudioEngine::SetDeviceVolumePercent(targetDeviceId, volPercent);
-    }
-
-    // 2. Optionally also set AIMP internal player volume (0.0f .. 1.0f)
-    if (config_.applyToAimpVolume && core_) {
-        ComPtr<IAIMPServiceMessageDispatcher> dispatcher;
-        if (SUCCEEDED(core_->QueryInterface(IID_IAIMPServiceMessageDispatcher, dispatcher.PutVoid())) && dispatcher) {
-            float volFloat = static_cast<float>(volPercent) / 100.0f;
-            dispatcher->Send(AIMP_MSG_PROPERTY_VOLUME, AIMP_MSG_PROPVALUE_SET, &volFloat);
+    const bool winDeviceEnabled = isHeadphones ? config_.applyHeadphonesVolume : config_.applySpeakerVolume;
+    if (config_.applyToWindowsEndpoint && winDeviceEnabled) {
+        winVol = std::clamp(
+            isHeadphones ? config_.headphonesVolume : config_.speakerVolume, 0, 100);
+        if (AudioEngine::SetDeviceVolumePercent(targetDeviceId, winVol)) {
+            appliedWin = true;
         }
     }
+
+    // 2. Set AIMP internal player volume (0.0f .. 1.0f) using AIMP's dedicated per-device sliders
+    if (config_.applyToAimpVolume && core_) {
+        aimpVol = std::clamp(
+            isHeadphones ? config_.aimpHeadphonesVolume : config_.aimpSpeakerVolume, 0, 100);
+        ComPtr<IAIMPServiceMessageDispatcher> dispatcher;
+        if (SUCCEEDED(core_->QueryInterface(IID_IAIMPServiceMessageDispatcher, dispatcher.PutVoid())) && dispatcher) {
+            float volFloat = static_cast<float>(aimpVol) / 100.0f;
+            if (SUCCEEDED(dispatcher->Send(AIMP_MSG_PROPERTY_VOLUME, AIMP_MSG_PROPVALUE_SET, &volFloat))) {
+                appliedAimp = true;
+            }
+        }
+    }
+
+    if (outAppliedWin) *outAppliedWin = appliedWin;
+    if (outWinVol) *outWinVol = winVol;
+    if (outAppliedAimp) *outAppliedAimp = appliedAimp;
+    if (outAimpVol) *outAimpVol = aimpVol;
 }
 
 void AudioSwitcherPlugin::ToggleAimpOutput() {
@@ -272,18 +304,17 @@ void AudioSwitcherPlugin::ToggleAimpOutput() {
     const std::wstring& targetId = targetIsHeadphones ? config_.headphonesDeviceId : config_.speakerDeviceId;
 
     // Apply safe volume BEFORE routing audio to the target device
-    ApplySafeVolume(targetId, targetIsHeadphones);
+    bool appliedWin = false;
+    int winVol = 0;
+    bool appliedAimp = false;
+    int aimpVol = 0;
+    ApplySafeVolume(targetId, targetIsHeadphones, &appliedWin, &winVol, &appliedAimp, &aimpVol);
 
     if (AudioEngine::SetProcessOutputDevice(pid, targetId)) {
         std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
         if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
 
-        std::wstring msg = L"AIMP Output -> " + name;
-        bool volEnabled = targetIsHeadphones ? config_.applyHeadphonesVolume : config_.applySpeakerVolume;
-        if (volEnabled && (config_.applyToWindowsEndpoint || config_.applyToAimpVolume)) {
-            int vol = targetIsHeadphones ? config_.headphonesVolume : config_.speakerVolume;
-            msg += L" (" + std::to_wstring(vol) + L"%)";
-        }
+        std::wstring msg = L"AIMP Output -> " + name + FormatVolumeSuffix(appliedWin, winVol, appliedAimp, aimpVol);
         ShowNotification(msg);
     } else {
         ShowNotification(L"Audio Switcher: Failed to switch AIMP output (is the device connected?).");
@@ -301,22 +332,28 @@ void AudioSwitcherPlugin::ToggleSystemOutput() {
     const bool targetIsHeadphones = !currentlyHeadphones;
     const std::wstring& targetId = targetIsHeadphones ? config_.headphonesDeviceId : config_.speakerDeviceId;
 
-    // Apply safe volume BEFORE switching system default endpoint
-    ApplySafeVolume(targetId, targetIsHeadphones);
+    // Apply safe volume BEFORE switching system default endpoint (applies both Windows & AIMP internal volumes)
+    bool appliedWin = false;
+    int winVol = 0;
+    bool appliedAimp = false;
+    int aimpVol = 0;
+    ApplySafeVolume(targetId, targetIsHeadphones, &appliedWin, &winVol, &appliedAimp, &aimpVol);
 
-    // Clear any AIMP per-app override so AIMP also follows the new system default
-    AudioEngine::SetProcessOutputDevice(GetCurrentProcessId(), L"");
+    // Keep AIMP on its current playing output device:
+    // - If AIMP already has a per-app device set, leave it untouched.
+    // - If AIMP has no per-app override (it was following the old Windows default),
+    //   pin AIMP to the old system default device BEFORE switching the system default.
+    const DWORD pid = GetCurrentProcessId();
+    const std::wstring aimpCurrent = AudioEngine::GetProcessOutputDeviceId(pid);
+    if (aimpCurrent.empty() && !current.empty()) {
+        AudioEngine::SetProcessOutputDevice(pid, current);
+    }
 
     if (AudioEngine::SetSystemDefaultDevice(targetId)) {
         std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
         if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
 
-        std::wstring msg = L"System Output -> " + name;
-        bool volEnabled = targetIsHeadphones ? config_.applyHeadphonesVolume : config_.applySpeakerVolume;
-        if (volEnabled && (config_.applyToWindowsEndpoint || config_.applyToAimpVolume)) {
-            int vol = targetIsHeadphones ? config_.headphonesVolume : config_.speakerVolume;
-            msg += L" (" + std::to_wstring(vol) + L"%)";
-        }
+        std::wstring msg = L"System Output -> " + name + FormatVolumeSuffix(appliedWin, winVol, appliedAimp, aimpVol);
         ShowNotification(msg);
     } else {
         ShowNotification(L"Audio Switcher: Failed to switch System output (is the device connected?).");

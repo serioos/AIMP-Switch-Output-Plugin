@@ -9,6 +9,8 @@ constexpr wchar_t kKeyHeadphonesId[]       = L"AudioSwitcher\\HeadphonesDeviceId
 constexpr wchar_t kKeySpeakerId[]          = L"AudioSwitcher\\SpeakerDeviceId";
 constexpr wchar_t kKeyHeadphonesVol[]      = L"AudioSwitcher\\HeadphonesVolume";
 constexpr wchar_t kKeySpeakerVol[]         = L"AudioSwitcher\\SpeakerVolume";
+constexpr wchar_t kKeyAimpHeadphonesVol[]  = L"AudioSwitcher\\AimpHeadphonesVolume";
+constexpr wchar_t kKeyAimpSpeakerVol[]     = L"AudioSwitcher\\AimpSpeakerVolume";
 constexpr wchar_t kKeyApplyHeadphonesVol[] = L"AudioSwitcher\\ApplyHeadphonesVolume";
 constexpr wchar_t kKeyApplySpeakerVol[]    = L"AudioSwitcher\\ApplySpeakerVolume";
 constexpr wchar_t kKeyApplyWindowsVol[]    = L"AudioSwitcher\\ApplyToWindowsEndpoint";
@@ -64,6 +66,8 @@ void PluginConfig::Load(IAIMPCore* core) {
     speakerDeviceId        = ReadStr(core, cfg.Get(), kKeySpeakerId);
     headphonesVolume       = std::clamp(ReadInt(core, cfg.Get(), kKeyHeadphonesVol, 25), 0, 100);
     speakerVolume          = std::clamp(ReadInt(core, cfg.Get(), kKeySpeakerVol, 50), 0, 100);
+    aimpHeadphonesVolume   = std::clamp(ReadInt(core, cfg.Get(), kKeyAimpHeadphonesVol, headphonesVolume), 0, 100);
+    aimpSpeakerVolume      = std::clamp(ReadInt(core, cfg.Get(), kKeyAimpSpeakerVol, speakerVolume), 0, 100);
     applyHeadphonesVolume  = ReadInt(core, cfg.Get(), kKeyApplyHeadphonesVol, 1) != 0;
     applySpeakerVolume     = ReadInt(core, cfg.Get(), kKeyApplySpeakerVol, 1) != 0;
     applyToWindowsEndpoint = ReadInt(core, cfg.Get(), kKeyApplyWindowsVol, 1) != 0;
@@ -83,6 +87,8 @@ void PluginConfig::Save(IAIMPCore* core) const {
     WriteStr(core, cfg.Get(), kKeySpeakerId, speakerDeviceId);
     WriteInt(core, cfg.Get(), kKeyHeadphonesVol, std::clamp(headphonesVolume, 0, 100));
     WriteInt(core, cfg.Get(), kKeySpeakerVol, std::clamp(speakerVolume, 0, 100));
+    WriteInt(core, cfg.Get(), kKeyAimpHeadphonesVol, std::clamp(aimpHeadphonesVolume, 0, 100));
+    WriteInt(core, cfg.Get(), kKeyAimpSpeakerVol, std::clamp(aimpSpeakerVolume, 0, 100));
     WriteInt(core, cfg.Get(), kKeyApplyHeadphonesVol, applyHeadphonesVolume ? 1 : 0);
     WriteInt(core, cfg.Get(), kKeyApplySpeakerVol, applySpeakerVolume ? 1 : 0);
     WriteInt(core, cfg.Get(), kKeyApplyWindowsVol, applyToWindowsEndpoint ? 1 : 0);
