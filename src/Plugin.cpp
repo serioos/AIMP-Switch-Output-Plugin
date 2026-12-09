@@ -8,43 +8,18 @@
 #include <commctrl.h>
 #include <algorithm>
 
-class HotkeyActionEvent : public AimpUnknown<IAIMPActionEvent> {
-public:
-    HotkeyActionEvent(AudioSwitcherPlugin* plugin, bool isSystemToggle)
-        : plugin_(plugin), isSystemToggle_(isSystemToggle) {}
-
-    void Detach() { plugin_ = nullptr; }
-
-    HRESULT WINAPI QueryInterface(REFIID riid, LPVOID* ppvObj) override {
-        if (!ppvObj) return E_POINTER;
-        if (riid == IID_IAIMPActionEvent) {
-            *ppvObj = static_cast<IAIMPActionEvent*>(this);
-            AddRef();
-            return S_OK;
-        }
-        return AimpUnknown<IAIMPActionEvent>::QueryInterface(riid, ppvObj);
-    }
-
-    void WINAPI OnExecute(IUnknown* /*Data*/) override {
-        if (!plugin_) return;
-        if (isSystemToggle_) {
-            plugin_->ToggleSystemOutput();
-        } else {
-            plugin_->ToggleAimpOutput();
-        }
-    }
-
-private:
-    AudioSwitcherPlugin* plugin_;
-    bool isSystemToggle_;
-};
-
 namespace {
 
 HINSTANCE g_hInstance = nullptr;
+AudioSwitcherPlugin* g_pluginInstance = nullptr;
+HHOOK g_llKeyboardHook = nullptr;
+bool g_llAimpHeld = false;
+bool g_llSystemHeld = false;
+
 constexpr wchar_t kHotkeyWndClass[] = L"AimpAudioSwitcherGlobalHotkeyWnd";
 constexpr int kHotkeyIdAimp = 1;
 constexpr int kHotkeyIdSystem = 2;
+constexpr BYTE kModifierMask = HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT | kHotkeyModWin;
 
 UINT ConvertHotkeyModifiers(BYTE hotkeyFlags) {
     UINT mods = MOD_NOREPEAT;
@@ -53,6 +28,43 @@ UINT ConvertHotkeyModifiers(BYTE hotkeyFlags) {
     if (hotkeyFlags & HOTKEYF_ALT)     mods |= MOD_ALT;
     if (hotkeyFlags & kHotkeyModWin)   mods |= MOD_WIN;
     return mods;
+}
+
+bool NeedsLowLevelHook(WORD hotkey) {
+    const BYTE vk = LOBYTE(hotkey);
+    const BYTE mods = HIBYTE(hotkey);
+    if (vk == 0) return false;
+    // Windows RegisterHotKey accepts Ctrl+Break (VK_CANCEL) / Ctrl+Pause without error
+    // but never delivers WM_HOTKEY when the user presses it. Handle via WH_KEYBOARD_LL.
+    if (vk == VK_CANCEL) return true;
+    if (vk == VK_PAUSE && (mods & HOTKEYF_CONTROL) != 0) return true;
+    return false;
+}
+
+BYTE QueryCurrentModifierMask() {
+    BYTE mods = 0;
+    if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   mods |= HOTKEYF_SHIFT;
+    if ((GetAsyncKeyState(VK_CONTROL) & 0x8000) != 0) mods |= HOTKEYF_CONTROL;
+    if ((GetAsyncKeyState(VK_MENU) & 0x8000) != 0)    mods |= HOTKEYF_ALT;
+    if ((GetAsyncKeyState(VK_LWIN) & 0x8000) != 0 ||
+        (GetAsyncKeyState(VK_RWIN) & 0x8000) != 0)    mods |= kHotkeyModWin;
+    return mods;
+}
+
+bool MatchesLowLevelHotkey(WORD hotkey, DWORD vkCode, BYTE curMods) {
+    if (!NeedsLowLevelHook(hotkey)) return false;
+    const BYTE targetVk = LOBYTE(hotkey);
+    const BYTE targetMods = HIBYTE(hotkey) & kModifierMask;
+    if (targetMods != curMods) return false;
+
+    if (vkCode == targetVk) return true;
+    // Treat VK_CANCEL and VK_PAUSE interchangeably when Ctrl is held
+    if ((targetMods & HOTKEYF_CONTROL) != 0 &&
+        (targetVk == VK_CANCEL || targetVk == VK_PAUSE) &&
+        (vkCode == VK_CANCEL || vkCode == VK_PAUSE)) {
+        return true;
+    }
+    return false;
 }
 
 std::wstring FormatVolumeSuffix(bool appliedWin, int winVol, bool appliedAimp, int aimpVol) {
@@ -110,6 +122,7 @@ HRESULT WINAPI AudioSwitcherPlugin::Initialize(IAIMPCore* Core) {
     if (!Core) return E_POINTER;
     core_ = Core;
     core_->AddRef();
+    g_pluginInstance = this;
 
     config_.Load(core_);
 
@@ -119,34 +132,19 @@ HRESULT WINAPI AudioSwitcherPlugin::Initialize(IAIMPCore* Core) {
 
     // Register Settings page under Preferences -> Plugins -> Audio Switcher
     optionsFrame_ = new OptionsFrame(core_, this);
-    core_->RegisterExtension(IID_IAIMPServiceOptionsDialog, static_cast<IAIMPOptionsDialogFrame*>(optionsFrame_));
-
-    // Also register actions under Preferences -> Hotkeys -> Audio Switcher (Local & Global columns)
-    RegisterHotkeyAction(
-        L"aimp.audioswitcher.toggle_aimp",
-        L"Toggle AIMP Output (Headphones / BT Speaker)",
-        false);
-    RegisterHotkeyAction(
-        L"aimp.audioswitcher.toggle_system",
-        L"Toggle System Output Excluding AIMP (Headphones / BT Speaker)",
-        true);
+    core_->RegisterExtension(
+        IID_IAIMPServiceOptionsDialog,
+        static_cast<IAIMPOptionsDialogFrame*>(optionsFrame_));
 
     return S_OK;
 }
 
 HRESULT WINAPI AudioSwitcherPlugin::Finalize() {
+    UninstallLowLevelHook();
     DestroyHotkeyWindow();
-
-    for (auto& evt : actionEvents_) {
-        if (evt) evt->Detach();
+    if (g_pluginInstance == this) {
+        g_pluginInstance = nullptr;
     }
-    if (core_) {
-        for (auto& action : actions_) {
-            if (action) core_->UnregisterExtension(action.Get());
-        }
-    }
-    actions_.clear();
-    actionEvents_.clear();
 
     if (optionsFrame_) {
         if (core_) {
@@ -197,6 +195,60 @@ void AudioSwitcherPlugin::DestroyHotkeyWindow() {
     }
 }
 
+void AudioSwitcherPlugin::InstallLowLevelHook() {
+    if (g_llKeyboardHook) return;
+    g_llAimpHeld = false;
+    g_llSystemHeld = false;
+    g_llKeyboardHook = SetWindowsHookExW(
+        WH_KEYBOARD_LL,
+        &AudioSwitcherPlugin::LowLevelKeyboardProc,
+        g_hInstance,
+        0);
+}
+
+void AudioSwitcherPlugin::UninstallLowLevelHook() {
+    if (g_llKeyboardHook) {
+        UnhookWindowsHookEx(g_llKeyboardHook);
+        g_llKeyboardHook = nullptr;
+    }
+    g_llAimpHeld = false;
+    g_llSystemHeld = false;
+}
+
+LRESULT CALLBACK AudioSwitcherPlugin::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_pluginInstance && !g_pluginInstance->hotkeysSuspended_ && g_pluginInstance->hotkeyHwnd_) {
+        const auto* kb = reinterpret_cast<const KBDLLHOOKSTRUCT*>(lParam);
+        const bool isDown = (wParam == WM_KEYDOWN || wParam == WM_SYSKEYDOWN);
+        const bool isUp = (wParam == WM_KEYUP || wParam == WM_SYSKEYUP);
+
+        if (isUp) {
+            if (kb->vkCode == VK_CANCEL || kb->vkCode == VK_PAUSE) {
+                g_llAimpHeld = false;
+                g_llSystemHeld = false;
+            }
+        } else if (isDown) {
+            const BYTE curMods = QueryCurrentModifierMask();
+            const PluginConfig& cfg = g_pluginInstance->config_;
+
+            if (MatchesLowLevelHotkey(cfg.aimpGlobalHotkey, kb->vkCode, curMods)) {
+                if (!g_llAimpHeld) {
+                    g_llAimpHeld = true;
+                    PostMessageW(g_pluginInstance->hotkeyHwnd_, WM_HOTKEY, kHotkeyIdAimp, 0);
+                }
+                return 1;
+            }
+            if (MatchesLowLevelHotkey(cfg.systemGlobalHotkey, kb->vkCode, curMods)) {
+                if (!g_llSystemHeld) {
+                    g_llSystemHeld = true;
+                    PostMessageW(g_pluginInstance->hotkeyHwnd_, WM_HOTKEY, kHotkeyIdSystem, 0);
+                }
+                return 1;
+            }
+        }
+    }
+    return CallNextHookEx(g_llKeyboardHook, nCode, wParam, lParam);
+}
+
 LRESULT CALLBACK AudioSwitcherPlugin::HotkeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
     AudioSwitcherPlugin* self = nullptr;
     if (msg == WM_NCCREATE) {
@@ -228,6 +280,7 @@ void AudioSwitcherPlugin::SetGlobalHotkeysSuspended(bool suspended) {
     hotkeysSuspended_ = suspended;
 
     if (suspended) {
+        UninstallLowLevelHook();
         if (hotkeyHwnd_) {
             UnregisterHotKey(hotkeyHwnd_, kHotkeyIdAimp);
             UnregisterHotKey(hotkeyHwnd_, kHotkeyIdSystem);
@@ -242,6 +295,7 @@ void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk)
     bool systemOk = true;
 
     hotkeysSuspended_ = false;
+    UninstallLowLevelHook();
 
     if (!hotkeyHwnd_) {
         CreateHotkeyWindow();
@@ -252,18 +306,33 @@ void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk)
 
         const BYTE aimpVk = LOBYTE(config_.aimpGlobalHotkey);
         const BYTE sysVk = LOBYTE(config_.systemGlobalHotkey);
+        bool needLlHook = false;
 
         if (aimpVk != 0) {
-            UINT mods = ConvertHotkeyModifiers(HIBYTE(config_.aimpGlobalHotkey));
-            aimpOk = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdAimp, mods, aimpVk) != FALSE);
+            if (NeedsLowLevelHook(config_.aimpGlobalHotkey)) {
+                needLlHook = true;
+            } else {
+                UINT mods = ConvertHotkeyModifiers(HIBYTE(config_.aimpGlobalHotkey));
+                aimpOk = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdAimp, mods, aimpVk) != FALSE);
+            }
         }
 
         if (sysVk != 0) {
             if (config_.systemGlobalHotkey == config_.aimpGlobalHotkey) {
                 systemOk = false;
+            } else if (NeedsLowLevelHook(config_.systemGlobalHotkey)) {
+                needLlHook = true;
             } else {
                 UINT mods = ConvertHotkeyModifiers(HIBYTE(config_.systemGlobalHotkey));
                 systemOk = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdSystem, mods, sysVk) != FALSE);
+            }
+        }
+
+        if (needLlHook) {
+            InstallLowLevelHook();
+            if (!g_llKeyboardHook) {
+                if (NeedsLowLevelHook(config_.aimpGlobalHotkey)) aimpOk = false;
+                if (NeedsLowLevelHook(config_.systemGlobalHotkey)) systemOk = false;
             }
         }
     }
@@ -273,33 +342,6 @@ void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk)
 
     if (outAimpOk) *outAimpOk = aimpOk;
     if (outSystemOk) *outSystemOk = systemOk;
-}
-
-void AudioSwitcherPlugin::RegisterHotkeyAction(
-    const std::wstring& id, const std::wstring& name, bool isSystemToggle) {
-    if (!core_) return;
-
-    ComPtr<IAIMPAction> action;
-    if (FAILED(core_->CreateObject(IID_IAIMPAction, action.PutVoid())) || !action) {
-        return;
-    }
-
-    ComPtr<IAIMPString> idStr(AimpStringHelper::Create(core_, id));
-    ComPtr<IAIMPString> nameStr(AimpStringHelper::Create(core_, name));
-    ComPtr<IAIMPString> groupStr(AimpStringHelper::Create(core_, L"Audio Switcher"));
-
-    if (idStr) action->SetValueAsObject(AIMP_ACTION_PROPID_ID, idStr.Get());
-    if (nameStr) action->SetValueAsObject(AIMP_ACTION_PROPID_NAME, nameStr.Get());
-    if (groupStr) action->SetValueAsObject(AIMP_ACTION_PROPID_GROUPNAME, groupStr.Get());
-    action->SetValueAsInt32(AIMP_ACTION_PROPID_ENABLED, 1);
-
-    ComPtr<HotkeyActionEvent> evt(new HotkeyActionEvent(this, isSystemToggle));
-    action->SetValueAsObject(AIMP_ACTION_PROPID_EVENT, evt.Get());
-
-    if (SUCCEEDED(core_->RegisterExtension(IID_IAIMPServiceActionManager, action.Get()))) {
-        actions_.push_back(std::move(action));
-        actionEvents_.push_back(std::move(evt));
-    }
 }
 
 void AudioSwitcherPlugin::ApplySafeVolume(

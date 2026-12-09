@@ -45,4 +45,3 @@ This repository includes `.github/workflows/build.yml`, which automatically comp
    - Set your Windows master safe volume levels and your dedicated AIMP internal player volume levels for Headphones and Bluetooth Speaker.
    - Under **Global Hotkeys (Works Anywhere)**, click each hotkey box and press your preferred key combo (e.g., `Ctrl+Alt+1` and `Ctrl+Alt+2`). These use native Windows `RegisterHotKey` so they work even when AIMP is unfocused or minimized.
    - Click **Apply**.
-   - *(Optional)* You can also bind them in **Preferences → Hotkeys → Audio Switcher** — if you use AIMP's Hotkeys table instead, be sure to assign them in the **Global** column rather than **Local** (and clear the built-in hotkey boxes above to avoid double-triggering).

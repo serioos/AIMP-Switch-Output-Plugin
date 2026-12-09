@@ -2,16 +2,13 @@
 
 #include <windows.h>
 #include <string>
-#include <vector>
 
 #include "apiPlugin.h"
 #include "apiCore.h"
-#include "apiActions.h"
 #include "AimpHelpers.h"
 #include "Config.h"
 
 class OptionsFrame;
-class HotkeyActionEvent;
 
 HINSTANCE GetPluginInstance();
 
@@ -36,6 +33,7 @@ public:
 
     // Temporarily suspend/resume global hotkeys while the user is recording a new hotkey in Options
     void SetGlobalHotkeysSuspended(bool suspended);
+    bool IsHotkeysSuspended() const { return hotkeysSuspended_; }
 
     bool IsAimpHotkeyOk() const { return lastAimpHotkeyOk_; }
     bool IsSystemHotkeyOk() const { return lastSystemHotkeyOk_; }
@@ -45,10 +43,12 @@ public:
 
 private:
     static LRESULT CALLBACK HotkeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
+    static LRESULT CALLBACK LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam);
 
     void CreateHotkeyWindow();
     void DestroyHotkeyWindow();
-    void RegisterHotkeyAction(const std::wstring& id, const std::wstring& name, bool isSystemToggle);
+    void InstallLowLevelHook();
+    void UninstallLowLevelHook();
     void ApplySafeVolume(
         const std::wstring& targetDeviceId,
         bool isHeadphones,
@@ -66,7 +66,4 @@ private:
     bool hotkeysSuspended_ = false;
     bool lastAimpHotkeyOk_ = true;
     bool lastSystemHotkeyOk_ = true;
-
-    std::vector<ComPtr<IAIMPAction>> actions_;
-    std::vector<ComPtr<HotkeyActionEvent>> actionEvents_;
 };

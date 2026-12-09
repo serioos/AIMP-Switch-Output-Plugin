@@ -25,6 +25,9 @@ constexpr CLSID kClsidPolicyConfigClient = {
 constexpr IID kIidPolicyConfig = {
     0xf8679f50, 0x850a, 0x41cf, { 0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8 }
 };
+constexpr IID kIidPolicyConfigVista = {
+    0x568b9108, 0x44bf, 0x40b4, { 0x90, 0x06, 0x86, 0xaf, 0xe5, 0xb5, 0xa6, 0x20 }
+};
 
 struct IPolicyConfig : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
@@ -239,6 +242,11 @@ bool AudioEngine::SetSystemDefaultDevice(const std::wstring& deviceId) {
     HRESULT hr = CoCreateInstance(
         kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
         kIidPolicyConfig, policy.PutVoid());
+    if (FAILED(hr) || !policy) {
+        hr = CoCreateInstance(
+            kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+            kIidPolicyConfigVista, policy.PutVoid());
+    }
     if (FAILED(hr) || !policy) return false;
 
     HRESULT hr1 = policy->SetDefaultEndpoint(deviceId.c_str(), eConsole);

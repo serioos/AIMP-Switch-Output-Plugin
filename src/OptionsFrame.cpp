@@ -1042,8 +1042,8 @@ void OptionsFrame::LayoutControls(int clientWidth, int clientHeight) {
     MoveWindow(btnTestSystem_, padX + btnW1 + gap + btnW2 + gap, y, btnW3, btnH, TRUE);
     y += Scale(30);
 
-    MoveWindow(lblTip_, padX, y, contentW, Scale(28), TRUE);
-    y += Scale(32);
+    MoveWindow(lblTip_, padX, y, contentW, Scale(34), TRUE);
+    y += Scale(38);
 
     contentHeight_ = (y - yOrigin) + Scale(8);
     if (UpdateScrollBar(clientHeight)) {
