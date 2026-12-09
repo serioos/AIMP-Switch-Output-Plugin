@@ -799,6 +799,8 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
     lf.lfCharSet = DEFAULT_CHARSET;
     lf.lfQuality = CLEARTYPE_QUALITY;
     wcscpy_s(lf.lfFaceName, L"Segoe UI");
+    if (font_) { DeleteObject(font_); font_ = nullptr; }
+    if (boldFont_) { DeleteObject(boldFont_); boldFont_ = nullptr; }
     font_ = CreateFontIndirectW(&lf);
 
     lf.lfWeight = FW_SEMIBOLD;
@@ -1103,7 +1105,9 @@ void WINAPI OptionsFrame::DestroyFrame() {
         plugin_->SetGlobalHotkeysSuspended(false);
     }
     if (hwnd_) {
-        DestroyWindow(hwnd_);
+        if (IsWindow(hwnd_)) {
+            DestroyWindow(hwnd_);
+        }
         hwnd_ = nullptr;
     }
     ClearChildHandles();
@@ -1183,6 +1187,12 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             }
             return 0;
         }
+        case WM_NCDESTROY: {
+            hwnd_ = nullptr;
+            ClearChildHandles();
+            SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
+            return 0;
+        }
         case WM_MOUSEWHEEL: {
             RECT rc{};
             GetClientRect(hwnd, &rc);
@@ -1190,7 +1200,9 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             int maxScroll = std::max(0, contentHeight_ - clientH);
             if (maxScroll > 0) {
                 int delta = GET_WHEEL_DELTA_WPARAM(wParam);
-                int newPos = std::clamp(scrollY_ - (delta / WHEEL_DELTA) * Scale(36), 0, maxScroll);
+                int step = MulDiv(delta, Scale(36), WHEEL_DELTA);
+                if (step == 0 && delta != 0) step = (delta > 0) ? 1 : -1;
+                int newPos = std::clamp(scrollY_ - step, 0, maxScroll);
                 if (newPos != scrollY_) {
                     scrollY_ = newPos;
                     LayoutControls(rc.right - rc.left, clientH);
@@ -1568,7 +1580,13 @@ void OptionsFrame::UpdateHotkeyStatus(bool aimpOk, bool systemOk, WORD aimpHotke
     if (aimpHotkey == 0 && systemHotkey == 0) {
         SetWindowTextW(lblHkStatus_,
             L"Click a box and press any key combo (Esc to cancel). Works anywhere in Windows.");
-    } else if (aimpHotkey != 0 && aimpHotkey == systemHotkey) {
+    } else if (LOBYTE(aimpHotkey) != 0 && LOBYTE(systemHotkey) != 0 &&
+               (HIBYTE(aimpHotkey) & (HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT | kHotkeyModWin)) ==
+               (HIBYTE(systemHotkey) & (HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT | kHotkeyModWin)) &&
+               (LOBYTE(aimpHotkey) == LOBYTE(systemHotkey) ||
+                (((HIBYTE(aimpHotkey) & HOTKEYF_CONTROL) != 0) &&
+                 (LOBYTE(aimpHotkey) == VK_CANCEL || LOBYTE(aimpHotkey) == VK_PAUSE) &&
+                 (LOBYTE(systemHotkey) == VK_CANCEL || LOBYTE(systemHotkey) == VK_PAUSE)))) {
         SetWindowTextW(lblHkStatus_,
             L"Warning: Both actions use the same hotkey. Choose two different key combos.");
     } else if (!aimpOk && !systemOk) {

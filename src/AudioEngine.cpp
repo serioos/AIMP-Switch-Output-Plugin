@@ -22,17 +22,39 @@ constexpr wchar_t kRenderInterfaceGuid[] = L"{e6327cad-dcec-4949-ae8a-991e976a79
 constexpr CLSID kClsidPolicyConfigClient = {
     0x870af99c, 0x171d, 0x4f9e, { 0xaf, 0x0d, 0xe6, 0x3d, 0xf4, 0x0c, 0x2b, 0xc9 }
 };
+constexpr CLSID kClsidPolicyConfigVistaClient = {
+    0x294935ce, 0xf637, 0x4e7c, { 0xa4, 0x1b, 0xab, 0x25, 0x54, 0x60, 0xb8, 0x62 }
+};
 constexpr IID kIidPolicyConfig = {
     0xf8679f50, 0x850a, 0x41cf, { 0x9c, 0x72, 0x43, 0x0f, 0x29, 0x02, 0x90, 0xc8 }
+};
+constexpr IID kIidPolicyConfig10 = {
+    0xca286fc3, 0x91fd, 0x42c3, { 0x8e, 0x9b, 0xca, 0xaf, 0xa6, 0x62, 0x42, 0xe3 }
 };
 constexpr IID kIidPolicyConfigVista = {
     0x568b9108, 0x44bf, 0x40b4, { 0x90, 0x06, 0x86, 0xaf, 0xe5, 0xb5, 0xa6, 0x20 }
 };
 
+// Windows 7 / 10 / 11 layout: SetDefaultEndpoint is at vtable slot 13
 struct IPolicyConfig : public IUnknown {
     virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
     virtual HRESULT STDMETHODCALLTYPE ResetDeviceFormat(PCWSTR) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetShareMode(PCWSTR, void*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetPropertyValue(PCWSTR, const PROPERTYKEY&, PROPVARIANT*) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetDefaultEndpoint(PCWSTR wszDeviceId, ERole eRole) = 0;
+    virtual HRESULT STDMETHODCALLTYPE SetEndpointVisibility(PCWSTR, INT) = 0;
+};
+
+// Vista fallback layout: omits ResetDeviceFormat, so SetDefaultEndpoint is at vtable slot 12
+struct IPolicyConfigVista : public IUnknown {
+    virtual HRESULT STDMETHODCALLTYPE GetMixFormat(PCWSTR, WAVEFORMATEX**) = 0;
+    virtual HRESULT STDMETHODCALLTYPE GetDeviceFormat(PCWSTR, INT, WAVEFORMATEX**) = 0;
     virtual HRESULT STDMETHODCALLTYPE SetDeviceFormat(PCWSTR, WAVEFORMATEX*, WAVEFORMATEX*) = 0;
     virtual HRESULT STDMETHODCALLTYPE GetProcessingPeriod(PCWSTR, INT, PINT64, PINT64) = 0;
     virtual HRESULT STDMETHODCALLTYPE SetProcessingPeriod(PCWSTR, PINT64) = 0;
@@ -173,6 +195,85 @@ std::wstring ReadDeviceFriendlyName(IMMDevice* device) {
     return name;
 }
 
+// Extract the "{guid}" registry subkey portion from an MMDevice ID "{0.0.0.00000000}.{guid}"
+std::wstring ExtractEndpointGuid(const std::wstring& deviceId) {
+    const size_t dotPos = deviceId.rfind(L'.');
+    if (dotPos != std::wstring::npos && dotPos + 1 < deviceId.size()) {
+        return deviceId.substr(dotPos + 1);
+    }
+    return deviceId;
+}
+
+bool ReadRoleTimestamp(HKEY renderRoot, const std::wstring& guidSubkey, const wchar_t* roleValueName, ULONGLONG& outTime) {
+    HKEY devKey = nullptr;
+    if (RegOpenKeyExW(renderRoot, guidSubkey.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &devKey) != ERROR_SUCCESS) {
+        return false;
+    }
+
+    SYSTEMTIME st{};
+    DWORD type = 0;
+    DWORD cb = sizeof(st);
+    const LONG rc = RegQueryValueExW(devKey, roleValueName, nullptr, &type, reinterpret_cast<LPBYTE>(&st), &cb);
+    RegCloseKey(devKey);
+
+    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb != sizeof(SYSTEMTIME)) {
+        return false;
+    }
+
+    FILETIME ft{};
+    if (!SystemTimeToFileTime(&st, &ft)) {
+        return false;
+    }
+    ULARGE_INTEGER uli{};
+    uli.LowPart = ft.dwLowDateTime;
+    uli.HighPart = ft.dwHighDateTime;
+    outTime = uli.QuadPart;
+    return true;
+}
+
+// Query the true global Windows default render endpoint from HKLM\...\MMDevices\Audio\Render.
+// Unlike IMMDeviceEnumerator::GetDefaultAudioEndpoint, this is unaffected by per-app audio routing
+// set on the calling process (AIMP.exe) via IAudioPolicyConfigFactory.
+std::wstring QueryGlobalDefaultRenderDeviceFromRegistry(const std::vector<AudioDeviceInfo>& activeDevices) {
+    if (activeDevices.empty()) return L"";
+
+    HKEY renderRoot = nullptr;
+    if (RegOpenKeyExW(
+            HKEY_LOCAL_MACHINE,
+            L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render",
+            0,
+            KEY_READ | KEY_WOW64_64KEY,
+            &renderRoot) != ERROR_SUCCESS) {
+        return L"";
+    }
+
+    auto findNewestForRole = [&](const wchar_t* roleName) -> std::wstring {
+        std::wstring bestId;
+        ULONGLONG bestTime = 0;
+        bool found = false;
+        for (const auto& dev : activeDevices) {
+            ULONGLONG ts = 0;
+            if (ReadRoleTimestamp(renderRoot, ExtractEndpointGuid(dev.id), roleName, ts)) {
+                if (!found || ts > bestTime) {
+                    bestTime = ts;
+                    bestId = dev.id;
+                    found = true;
+                }
+            }
+        }
+        return bestId;
+    };
+
+    // Role:0 (eConsole) is the primary system playback default; fall back to Role:1 (eMultimedia)
+    std::wstring result = findNewestForRole(L"Role:0");
+    if (result.empty()) {
+        result = findNewestForRole(L"Role:1");
+    }
+
+    RegCloseKey(renderRoot);
+    return result;
+}
+
 } // namespace
 
 std::vector<AudioDeviceInfo> AudioEngine::EnumerateOutputDevices() {
@@ -214,7 +315,36 @@ std::vector<AudioDeviceInfo> AudioEngine::EnumerateOutputDevices() {
     return devices;
 }
 
+bool AudioEngine::IsDeviceActive(const std::wstring& deviceId) {
+    if (deviceId.empty()) return false;
+    ComScope com;
+
+    ComPtr<IMMDeviceEnumerator> enumerator;
+    if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
+            __uuidof(IMMDeviceEnumerator), enumerator.PutVoid())) || !enumerator) {
+        return false;
+    }
+
+    ComPtr<IMMDevice> dev;
+    if (FAILED(enumerator->GetDevice(deviceId.c_str(), dev.Put())) || !dev) {
+        return false;
+    }
+
+    DWORD state = 0;
+    if (FAILED(dev->GetState(&state))) {
+        return false;
+    }
+    return state == DEVICE_STATE_ACTIVE;
+}
+
 std::wstring AudioEngine::GetSystemDefaultDeviceId() {
+    const std::vector<AudioDeviceInfo> activeDevices = EnumerateOutputDevices();
+    std::wstring globalDefault = QueryGlobalDefaultRenderDeviceFromRegistry(activeDevices);
+    if (!globalDefault.empty()) {
+        return globalDefault;
+    }
+
+    // Fallback if Role timestamps are unavailable in the registry
     ComScope com;
     ComPtr<IMMDeviceEnumerator> enumerator;
     if (FAILED(CoCreateInstance(__uuidof(MMDeviceEnumerator), nullptr, CLSCTX_ALL,
@@ -224,7 +354,9 @@ std::wstring AudioEngine::GetSystemDefaultDeviceId() {
 
     ComPtr<IMMDevice> dev;
     if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eMultimedia, dev.Put())) || !dev) {
-        return L"";
+        if (FAILED(enumerator->GetDefaultAudioEndpoint(eRender, eConsole, dev.Put())) || !dev) {
+            return L"";
+        }
     }
 
     LPWSTR rawId = nullptr;
@@ -238,6 +370,7 @@ bool AudioEngine::SetSystemDefaultDevice(const std::wstring& deviceId) {
     if (deviceId.empty()) return false;
     ComScope com;
 
+    // 1. Standard IPolicyConfig (Windows 7 / 10 / 11) and IPolicyConfig10 (slot 13 = SetDefaultEndpoint)
     ComPtr<IPolicyConfig> policy;
     HRESULT hr = CoCreateInstance(
         kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
@@ -245,15 +378,33 @@ bool AudioEngine::SetSystemDefaultDevice(const std::wstring& deviceId) {
     if (FAILED(hr) || !policy) {
         hr = CoCreateInstance(
             kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
-            kIidPolicyConfigVista, policy.PutVoid());
+            kIidPolicyConfig10, policy.PutVoid());
     }
-    if (FAILED(hr) || !policy) return false;
+    if (SUCCEEDED(hr) && policy) {
+        HRESULT hr1 = policy->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+        HRESULT hr2 = policy->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+        HRESULT hr3 = policy->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+        return SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
+    }
 
-    HRESULT hr1 = policy->SetDefaultEndpoint(deviceId.c_str(), eConsole);
-    HRESULT hr2 = policy->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
-    HRESULT hr3 = policy->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+    // 2. Properly typed IPolicyConfigVista fallback (slot 12 = SetDefaultEndpoint)
+    ComPtr<IPolicyConfigVista> vistaPolicy;
+    hr = CoCreateInstance(
+        kClsidPolicyConfigClient, nullptr, CLSCTX_ALL,
+        kIidPolicyConfigVista, vistaPolicy.PutVoid());
+    if (FAILED(hr) || !vistaPolicy) {
+        hr = CoCreateInstance(
+            kClsidPolicyConfigVistaClient, nullptr, CLSCTX_ALL,
+            kIidPolicyConfigVista, vistaPolicy.PutVoid());
+    }
+    if (SUCCEEDED(hr) && vistaPolicy) {
+        HRESULT hr1 = vistaPolicy->SetDefaultEndpoint(deviceId.c_str(), eConsole);
+        HRESULT hr2 = vistaPolicy->SetDefaultEndpoint(deviceId.c_str(), eMultimedia);
+        HRESULT hr3 = vistaPolicy->SetDefaultEndpoint(deviceId.c_str(), eCommunications);
+        return SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
+    }
 
-    return SUCCEEDED(hr1) || SUCCEEDED(hr2) || SUCCEEDED(hr3);
+    return false;
 }
 
 std::wstring AudioEngine::GetProcessOutputDeviceId(DWORD processId) {

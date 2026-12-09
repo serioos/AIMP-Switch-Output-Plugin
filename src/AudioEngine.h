@@ -14,7 +14,11 @@ public:
     // Enumerate all currently active playback (render) audio devices on Windows
     static std::vector<AudioDeviceInfo> EnumerateOutputDevices();
 
-    // Get the current Windows system default playback endpoint ID (eMultimedia)
+    // Check whether a specific playback endpoint is currently active/connected
+    static bool IsDeviceActive(const std::wstring& deviceId);
+
+    // Get the true global Windows system default playback endpoint ID
+    // (unaffected by any per-app override on the calling process)
     static std::wstring GetSystemDefaultDeviceId();
 
     // Set the Windows system default playback device (all roles: Console, Multimedia, Communications)

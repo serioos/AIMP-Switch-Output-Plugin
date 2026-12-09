@@ -41,6 +41,24 @@ bool NeedsLowLevelHook(WORD hotkey) {
     return false;
 }
 
+bool HotkeysEquivalent(WORD a, WORD b) {
+    const BYTE vkA = LOBYTE(a);
+    const BYTE vkB = LOBYTE(b);
+    if (vkA == 0 || vkB == 0) return false;
+
+    const BYTE modsA = HIBYTE(a) & kModifierMask;
+    const BYTE modsB = HIBYTE(b) & kModifierMask;
+    if (modsA != modsB) return false;
+    if (vkA == vkB) return true;
+
+    if ((modsA & HOTKEYF_CONTROL) != 0 &&
+        (vkA == VK_CANCEL || vkA == VK_PAUSE) &&
+        (vkB == VK_CANCEL || vkB == VK_PAUSE)) {
+        return true;
+    }
+    return false;
+}
+
 BYTE QueryCurrentModifierMask() {
     BYTE mods = 0;
     if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   mods |= HOTKEYF_SHIFT;
@@ -300,12 +318,17 @@ void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk)
     if (!hotkeyHwnd_) {
         CreateHotkeyWindow();
     }
-    if (hotkeyHwnd_) {
+
+    const BYTE aimpVk = LOBYTE(config_.aimpGlobalHotkey);
+    const BYTE sysVk = LOBYTE(config_.systemGlobalHotkey);
+
+    if (!hotkeyHwnd_) {
+        if (aimpVk != 0) aimpOk = false;
+        if (sysVk != 0) systemOk = false;
+    } else {
         UnregisterHotKey(hotkeyHwnd_, kHotkeyIdAimp);
         UnregisterHotKey(hotkeyHwnd_, kHotkeyIdSystem);
 
-        const BYTE aimpVk = LOBYTE(config_.aimpGlobalHotkey);
-        const BYTE sysVk = LOBYTE(config_.systemGlobalHotkey);
         bool needLlHook = false;
 
         if (aimpVk != 0) {
@@ -318,7 +341,7 @@ void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk)
         }
 
         if (sysVk != 0) {
-            if (config_.systemGlobalHotkey == config_.aimpGlobalHotkey) {
+            if (HotkeysEquivalent(config_.systemGlobalHotkey, config_.aimpGlobalHotkey)) {
                 systemOk = false;
             } else if (NeedsLowLevelHook(config_.systemGlobalHotkey)) {
                 needLlHook = true;
@@ -391,6 +414,10 @@ void AudioSwitcherPlugin::ToggleAimpOutput() {
         ShowNotification(L"Audio Switcher: Configure both devices in Preferences -> Plugins -> Audio Switcher.");
         return;
     }
+    if (AudioEngine::DeviceIdMatches(config_.headphonesDeviceId, config_.speakerDeviceId)) {
+        ShowNotification(L"Audio Switcher: Select two different devices in Preferences -> Plugins -> Audio Switcher.");
+        return;
+    }
 
     const DWORD pid = GetCurrentProcessId();
     std::wstring current = AudioEngine::GetProcessOutputDeviceId(pid);
@@ -401,6 +428,13 @@ void AudioSwitcherPlugin::ToggleAimpOutput() {
     const bool currentlyHeadphones = AudioEngine::DeviceIdMatches(current, config_.headphonesDeviceId);
     const bool targetIsHeadphones = !currentlyHeadphones;
     const std::wstring& targetId = targetIsHeadphones ? config_.headphonesDeviceId : config_.speakerDeviceId;
+
+    if (!AudioEngine::IsDeviceActive(targetId)) {
+        std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
+        if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
+        ShowNotification(L"Audio Switcher: " + name + L" is not connected.");
+        return;
+    }
 
     // Apply safe volume BEFORE routing audio to the target device
     bool appliedWin = false;
@@ -425,11 +459,22 @@ void AudioSwitcherPlugin::ToggleSystemOutput() {
         ShowNotification(L"Audio Switcher: Configure both devices in Preferences -> Plugins -> Audio Switcher.");
         return;
     }
+    if (AudioEngine::DeviceIdMatches(config_.headphonesDeviceId, config_.speakerDeviceId)) {
+        ShowNotification(L"Audio Switcher: Select two different devices in Preferences -> Plugins -> Audio Switcher.");
+        return;
+    }
 
     const std::wstring current = AudioEngine::GetSystemDefaultDeviceId();
     const bool currentlyHeadphones = AudioEngine::DeviceIdMatches(current, config_.headphonesDeviceId);
     const bool targetIsHeadphones = !currentlyHeadphones;
     const std::wstring& targetId = targetIsHeadphones ? config_.headphonesDeviceId : config_.speakerDeviceId;
+
+    if (!AudioEngine::IsDeviceActive(targetId)) {
+        std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
+        if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
+        ShowNotification(L"Audio Switcher: " + name + L" is not connected.");
+        return;
+    }
 
     // Apply safe volume BEFORE switching system default endpoint (Windows endpoint only; leave AIMP volume untouched)
     bool appliedWin = false;
@@ -444,8 +489,9 @@ void AudioSwitcherPlugin::ToggleSystemOutput() {
     //   pin AIMP to the old system default device BEFORE switching the system default.
     const DWORD pid = GetCurrentProcessId();
     const std::wstring aimpCurrent = AudioEngine::GetProcessOutputDeviceId(pid);
+    bool newlyPinnedAimp = false;
     if (aimpCurrent.empty() && !current.empty()) {
-        AudioEngine::SetProcessOutputDevice(pid, current);
+        newlyPinnedAimp = AudioEngine::SetProcessOutputDevice(pid, current);
     }
 
     if (AudioEngine::SetSystemDefaultDevice(targetId)) {
@@ -455,6 +501,9 @@ void AudioSwitcherPlugin::ToggleSystemOutput() {
         std::wstring msg = L"System Output -> " + name + FormatVolumeSuffix(appliedWin, winVol, appliedAimp, aimpVol);
         ShowNotification(msg);
     } else {
+        if (newlyPinnedAimp) {
+            AudioEngine::SetProcessOutputDevice(pid, L"");
+        }
         ShowNotification(L"Audio Switcher: Failed to switch System output (is the device connected?).");
     }
 }
