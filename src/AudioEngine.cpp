@@ -6,6 +6,7 @@
 #include <audiopolicy.h>
 #include <algorithm>
 #include <cwctype>
+#include <cstring>
 
 namespace {
 
@@ -204,31 +205,56 @@ std::wstring ExtractEndpointGuid(const std::wstring& deviceId) {
     return deviceId;
 }
 
-bool ReadRoleTimestamp(HKEY renderRoot, const std::wstring& guidSubkey, const wchar_t* roleValueName, ULONGLONG& outTime) {
+bool ReadRoleOrderValue(HKEY renderRoot, const std::wstring& guidSubkey, const wchar_t* valueName, ULONGLONG& outOrder) {
     HKEY devKey = nullptr;
     if (RegOpenKeyExW(renderRoot, guidSubkey.c_str(), 0, KEY_READ | KEY_WOW64_64KEY, &devKey) != ERROR_SUCCESS) {
         return false;
     }
 
-    SYSTEMTIME st{};
+    BYTE buf[32]{};
     DWORD type = 0;
-    DWORD cb = sizeof(st);
-    const LONG rc = RegQueryValueExW(devKey, roleValueName, nullptr, &type, reinterpret_cast<LPBYTE>(&st), &cb);
+    DWORD cb = sizeof(buf);
+    const LONG rc = RegQueryValueExW(devKey, valueName, nullptr, &type, buf, &cb);
     RegCloseKey(devKey);
 
-    if (rc != ERROR_SUCCESS || type != REG_BINARY || cb != sizeof(SYSTEMTIME)) {
+    if (rc != ERROR_SUCCESS) {
         return false;
     }
 
-    FILETIME ft{};
-    if (!SystemTimeToFileTime(&st, &ft)) {
-        return false;
+    // Windows 10/11 stores monotonically increasing 64-bit Level:0 / Level:1 / Level:2 values (REG_QWORD)
+    if (type == REG_QWORD && cb == sizeof(ULONGLONG)) {
+        ULONGLONG val = 0;
+        memcpy(&val, buf, sizeof(val));
+        outOrder = val;
+        return true;
     }
-    ULARGE_INTEGER uli{};
-    uli.LowPart = ft.dwLowDateTime;
-    uli.HighPart = ft.dwHighDateTime;
-    outTime = uli.QuadPart;
-    return true;
+    if (type == REG_DWORD && cb == sizeof(DWORD)) {
+        DWORD val = 0;
+        memcpy(&val, buf, sizeof(val));
+        outOrder = static_cast<ULONGLONG>(val);
+        return true;
+    }
+    // Windows 7/8 stores 16-byte UTC SYSTEMTIME values under Role:0 / Role:1 / Role:2 (REG_BINARY)
+    if (type == REG_BINARY && cb == sizeof(SYSTEMTIME)) {
+        SYSTEMTIME st{};
+        memcpy(&st, buf, sizeof(st));
+        FILETIME ft{};
+        if (!SystemTimeToFileTime(&st, &ft)) {
+            return false;
+        }
+        ULARGE_INTEGER uli{};
+        uli.LowPart = ft.dwLowDateTime;
+        uli.HighPart = ft.dwHighDateTime;
+        outOrder = uli.QuadPart;
+        return true;
+    }
+    if (type == REG_BINARY && cb == sizeof(ULONGLONG)) {
+        ULONGLONG val = 0;
+        memcpy(&val, buf, sizeof(val));
+        outOrder = val;
+        return true;
+    }
+    return false;
 }
 
 // Query the true global Windows default render endpoint from HKLM\...\MMDevices\Audio\Render.
@@ -247,15 +273,15 @@ std::wstring QueryGlobalDefaultRenderDeviceFromRegistry(const std::vector<AudioD
         return L"";
     }
 
-    auto findNewestForRole = [&](const wchar_t* roleName) -> std::wstring {
+    auto findHighestForValue = [&](const wchar_t* valueName) -> std::wstring {
         std::wstring bestId;
-        ULONGLONG bestTime = 0;
+        ULONGLONG bestOrder = 0;
         bool found = false;
         for (const auto& dev : activeDevices) {
-            ULONGLONG ts = 0;
-            if (ReadRoleTimestamp(renderRoot, ExtractEndpointGuid(dev.id), roleName, ts)) {
-                if (!found || ts > bestTime) {
-                    bestTime = ts;
+            ULONGLONG order = 0;
+            if (ReadRoleOrderValue(renderRoot, ExtractEndpointGuid(dev.id), valueName, order)) {
+                if (!found || order > bestOrder) {
+                    bestOrder = order;
                     bestId = dev.id;
                     found = true;
                 }
@@ -264,11 +290,11 @@ std::wstring QueryGlobalDefaultRenderDeviceFromRegistry(const std::vector<AudioD
         return bestId;
     };
 
-    // Role:0 (eConsole) is the primary system playback default; fall back to Role:1 (eMultimedia)
-    std::wstring result = findNewestForRole(L"Role:0");
-    if (result.empty()) {
-        result = findNewestForRole(L"Role:1");
-    }
+    // Windows 10/11 uses Level:0 (eConsole) / Level:1 (eMultimedia); Windows 7/8 uses Role:0 / Role:1
+    std::wstring result = findHighestForValue(L"Level:0");
+    if (result.empty()) result = findHighestForValue(L"Level:1");
+    if (result.empty()) result = findHighestForValue(L"Role:0");
+    if (result.empty()) result = findHighestForValue(L"Role:1");
 
     RegCloseKey(renderRoot);
     return result;

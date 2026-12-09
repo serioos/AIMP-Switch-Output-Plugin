@@ -15,6 +15,9 @@ AudioSwitcherPlugin* g_pluginInstance = nullptr;
 HHOOK g_llKeyboardHook = nullptr;
 bool g_llAimpHeld = false;
 bool g_llSystemHeld = false;
+ULONGLONG g_lastAimpToggleTick = 0;
+ULONGLONG g_lastSystemToggleTick = 0;
+constexpr ULONGLONG kToggleDebounceMs = 250;
 
 constexpr wchar_t kHotkeyWndClass[] = L"AimpAudioSwitcherGlobalHotkeyWnd";
 constexpr int kHotkeyIdAimp = 1;
@@ -410,6 +413,12 @@ void AudioSwitcherPlugin::ApplySafeVolume(
 }
 
 void AudioSwitcherPlugin::ToggleAimpOutput() {
+    const ULONGLONG now = GetTickCount64();
+    if (g_lastAimpToggleTick != 0 && (now - g_lastAimpToggleTick) < kToggleDebounceMs) {
+        return;
+    }
+    g_lastAimpToggleTick = now;
+
     if (config_.headphonesDeviceId.empty() || config_.speakerDeviceId.empty()) {
         ShowNotification(L"Audio Switcher: Configure both devices in Preferences -> Plugins -> Audio Switcher.");
         return;
@@ -455,6 +464,12 @@ void AudioSwitcherPlugin::ToggleAimpOutput() {
 }
 
 void AudioSwitcherPlugin::ToggleSystemOutput() {
+    const ULONGLONG now = GetTickCount64();
+    if (g_lastSystemToggleTick != 0 && (now - g_lastSystemToggleTick) < kToggleDebounceMs) {
+        return;
+    }
+    g_lastSystemToggleTick = now;
+
     if (config_.headphonesDeviceId.empty() || config_.speakerDeviceId.empty()) {
         ShowNotification(L"Audio Switcher: Configure both devices in Preferences -> Plugins -> Audio Switcher.");
         return;
