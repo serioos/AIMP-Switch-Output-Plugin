@@ -1,5 +1,4 @@
-/build/
-/dist/
+build/
+dist/
 *.dll
-*.o
-*.obj
+*.exe

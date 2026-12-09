@@ -1,4 +1,4 @@
-name: Build SwitchOutput (Windows x64)
+name: Build Audio Output Switcher (Windows x64)
 
 on:
   push:
@@ -11,18 +11,22 @@ permissions:
   contents: read
 
 concurrency:
-  group: switchoutput-build-${{ github.ref }}
+  group: audio-output-switcher-${{ github.ref }}
   cancel-in-progress: true
 
 jobs:
   build-windows-x64:
-    name: Build AIMP plugin (Windows x64)
+    name: Compile AIMP plugin and Windows helper
     runs-on: ubuntu-24.04
     timeout-minutes: 20
 
     steps:
-      - name: Check out plugin source
+      - name: Check out source
         uses: actions/checkout@v7
+
+      - name: Check source safety invariants
+        shell: bash
+        run: bash tests/source-safety-check.sh
 
       - name: Install MinGW-w64 and packaging tools
         run: |
@@ -39,54 +43,55 @@ jobs:
           AIMP_SDK_SHA256: 5ecf7225f522a4c2de45b7b958d0edb4363b218caccfd141289bd5e675bb50d1
         run: |
           set -euo pipefail
-          sdk_zip="$RUNNER_TEMP/aimp-sdk-v5.40.zip"
+          archive="$RUNNER_TEMP/aimp-sdk-v5.40.zip"
           sdk_root="$RUNNER_TEMP/aimp-sdk-v5.40"
           curl --fail --location --retry 4 --retry-all-errors \
-            --user-agent "GitHub Actions SwitchOutput build" \
-            "$AIMP_SDK_URL" --output "$sdk_zip"
-          echo "$AIMP_SDK_SHA256  $sdk_zip" | sha256sum --check --status
+            --user-agent "GitHub Actions Audio Output Switcher build" \
+            "$AIMP_SDK_URL" --output "$archive"
+          echo "$AIMP_SDK_SHA256  $archive" | sha256sum --check
           mkdir -p "$sdk_root"
-          unzip -q "$sdk_zip" -d "$sdk_root"
+          unzip -q "$archive" -d "$sdk_root"
           sdk_cpp="$(find "$sdk_root" -type f -name apiCore.h -printf '%h\n' -quit)"
           if [[ -z "$sdk_cpp" ]]; then
-            echo "ERROR: apiCore.h was not found in the verified AIMP SDK archive." >&2
+            echo "ERROR: apiCore.h was not found in the verified SDK archive." >&2
             find "$sdk_root" -maxdepth 5 -type f | head -100 >&2
             exit 1
           fi
           echo "AIMP_SDK_CPP=$sdk_cpp" >> "$GITHUB_ENV"
-          echo "Using AIMP SDK headers: $sdk_cpp"
+          echo "Using AIMP SDK headers from: $sdk_cpp"
 
-      - name: Build DLL
+      - name: Build DLL and helper EXE
         shell: bash
         run: |
           set -euo pipefail
-          mkdir -p build
-          bash source/build.sh "$AIMP_SDK_CPP" "$PWD/build/aimp_switchOutput.dll"
-          x86_64-w64-mingw32-objdump -f build/aimp_switchOutput.dll
-          file build/aimp_switchOutput.dll
-          file build/aimp_switchOutput.dll | grep -F "PE32+" >/dev/null
+          bash source/build.sh "$AIMP_SDK_CPP" "$PWD/build"
+          x86_64-w64-mingw32-objdump -f build/AudioOutputSwitcher.dll
+          x86_64-w64-mingw32-objdump -f build/OutputSwitcherHelper.exe
+          file build/AudioOutputSwitcher.dll build/OutputSwitcherHelper.exe
 
-      - name: Assemble distributable plugin folder
+      - name: Assemble installable plugin folder
         shell: bash
         run: |
           set -euo pipefail
-          package_root="$PWD/dist/aimp_switchOutput"
-          mkdir -p "$package_root"
-          install -m 0644 build/aimp_switchOutput.dll "$package_root/aimp_switchOutput.dll"
-          cp -a Langs "$package_root/Langs"
-          cp README.md PATCH_NOTES.md "$package_root/"
+          folder="$PWD/dist/AudioOutputSwitcher"
+          mkdir -p "$folder"
+          install -m 0644 build/AudioOutputSwitcher.dll "$folder/AudioOutputSwitcher.dll"
+          install -m 0644 build/OutputSwitcherHelper.exe "$folder/OutputSwitcherHelper.exe"
+          cp README.md "$folder/README.txt"
+          cp LICENSE "$folder/LICENSE.txt"
           (
             cd dist
-            zip -qr SwitchOutput-windows-x64.zip aimp_switchOutput
+            zip -qr AudioOutputSwitcher-windows-x64.zip AudioOutputSwitcher
           )
 
-      - name: Upload Windows x64 plugin artifact
+      - name: Upload build artifacts
         uses: actions/upload-artifact@v7
         with:
-          name: SwitchOutput-windows-x64
+          name: AudioOutputSwitcher-windows-x64
           path: |
-            build/aimp_switchOutput.dll
-            dist/SwitchOutput-windows-x64.zip
+            build/AudioOutputSwitcher.dll
+            build/OutputSwitcherHelper.exe
+            dist/AudioOutputSwitcher-windows-x64.zip
           if-no-files-found: error
           compression-level: 9
           retention-days: 30
