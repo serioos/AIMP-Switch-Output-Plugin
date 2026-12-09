@@ -2,6 +2,7 @@
 
 #include <windows.h>
 #include <string>
+#include <vector>
 
 #include "apiPlugin.h"
 #include "apiCore.h"
@@ -10,6 +11,7 @@
 #include "Config.h"
 
 class OptionsFrame;
+class HotkeyActionEvent;
 
 HINSTANCE GetPluginInstance();
 
@@ -31,6 +33,12 @@ public:
 
     // Register / re-register system-wide Win32 global hotkeys (work even when AIMP is unfocused)
     void ApplyGlobalHotkeys(bool* outAimpOk = nullptr, bool* outSystemOk = nullptr);
+
+    // Temporarily suspend/resume global hotkeys while the user is recording a new hotkey in Options
+    void SetGlobalHotkeysSuspended(bool suspended);
+
+    bool IsAimpHotkeyOk() const { return lastAimpHotkeyOk_; }
+    bool IsSystemHotkeyOk() const { return lastSystemHotkeyOk_; }
 
     const PluginConfig& GetConfig() const { return config_; }
     PluginConfig& GetConfigMutable() { return config_; }
@@ -54,4 +62,11 @@ private:
     PluginConfig config_;
     OptionsFrame* optionsFrame_ = nullptr;
     HWND hotkeyHwnd_ = nullptr;
+
+    bool hotkeysSuspended_ = false;
+    bool lastAimpHotkeyOk_ = true;
+    bool lastSystemHotkeyOk_ = true;
+
+    std::vector<ComPtr<IAIMPAction>> actions_;
+    std::vector<ComPtr<HotkeyActionEvent>> actionEvents_;
 };

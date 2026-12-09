@@ -1,6 +1,8 @@
 #pragma once
 
 #include <windows.h>
+#include <atomic>
+#include <string>
 #include <vector>
 
 #include "apiOptions.h"
@@ -9,12 +11,21 @@
 
 class AudioSwitcherPlugin;
 
-class OptionsFrame : public AimpUnknown<IAIMPOptionsDialogFrame> {
+class OptionsFrame :
+    public IAIMPOptionsDialogFrame,
+    public IAIMPOptionsDialogFrameKeyboardHelper,
+    public IAIMPOptionsDialogFrameKeyboardHelper2 {
 public:
     OptionsFrame(IAIMPCore* core, AudioSwitcherPlugin* plugin);
-    ~OptionsFrame() override;
+    virtual ~OptionsFrame();
 
+    void Detach();
+    static void UnregisterWindowClasses(HINSTANCE hInst);
+
+    // IUnknown
     HRESULT WINAPI QueryInterface(REFIID riid, LPVOID* ppvObj) override;
+    ULONG WINAPI AddRef() override;
+    ULONG WINAPI Release() override;
 
     // IAIMPOptionsDialogFrame
     HRESULT WINAPI GetName(IAIMPString** S) override;
@@ -22,7 +33,16 @@ public:
     void WINAPI DestroyFrame() override;
     void WINAPI Notification(int ID) override;
 
-    // Theme/font accessors for custom child hotkey boxes
+    // IAIMPOptionsDialogFrameKeyboardHelper
+    BOOL WINAPI DialogChar(WCHAR CharCode, INT32 Unused) override;
+    BOOL WINAPI DialogKey(WORD CharCode, INT32 Unused) override;
+    BOOL WINAPI SelectFirstControl() override;
+    BOOL WINAPI SelectNextControl(BOOL FindForward, BOOL CheckTabStop) override;
+
+    // IAIMPOptionsDialogFrameKeyboardHelper2
+    BOOL WINAPI SelectLastControl() override;
+
+    // Theme/font/focus accessors for custom child hotkey boxes
     HFONT GetUiFont() const { return font_; }
     HBRUSH GetInputBgBrush() const { return inputBgBrush_; }
     COLORREF GetInputBgColor() const { return inputBgColor_; }
@@ -30,6 +50,7 @@ public:
     COLORREF GetMutedTextColor() const { return mutedTextColor_; }
     COLORREF GetDividerColor() const { return dividerColor_; }
     int Scale(int px) const;
+    void OnHotkeyBoxFocusChanged(bool focused);
 
 private:
     static LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam);
@@ -38,15 +59,24 @@ private:
     void DetectTheme(HWND parentWnd);
     void ApplyThemeToControl(HWND ctrl, bool isCombo = false);
     HWND CreateHotkeyBox(int id, HINSTANCE hInst);
+    bool IsHotkeyBoxFocused() const;
+    std::wstring ReadComboDeviceId(HWND combo) const;
+    void SelectComboDeviceId(HWND combo, const std::wstring& targetId);
 
-    void PopulateDevices();
+    void PopulateDevices(
+        const std::wstring& preserveHeadphonesId = L"",
+        const std::wstring& preserveSpeakerId = L"");
     void LoadFromConfig();
+    void ResetToDefaults();
     void SaveToConfig();
     void NotifyModified();
     void UpdateVolumeLabels();
-    void UpdateHotkeyStatus(bool aimpOk, bool systemOk);
+    void UpdateHotkeyStatus(bool aimpOk, bool systemOk, WORD aimpHotkey, WORD systemHotkey);
     void LayoutControls(int clientWidth, int clientHeight);
-    void UpdateScrollBar(int clientHeight);
+    bool UpdateScrollBar(int clientHeight);
+    void ClearChildHandles();
+
+    std::atomic<LONG> refCount_{ 1 };
 
     IAIMPCore* core_ = nullptr;
     AudioSwitcherPlugin* plugin_ = nullptr;

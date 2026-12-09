@@ -116,13 +116,13 @@ struct WinRtApi {
         if (!combase) return false;
 
         roGetActivationFactory = reinterpret_cast<FnRoGetActivationFactory>(
-            GetProcAddress(combase, "RoGetActivationFactory"));
+            reinterpret_cast<void*>(GetProcAddress(combase, "RoGetActivationFactory")));
         createString = reinterpret_cast<FnWindowsCreateString>(
-            GetProcAddress(combase, "WindowsCreateString"));
+            reinterpret_cast<void*>(GetProcAddress(combase, "WindowsCreateString")));
         deleteString = reinterpret_cast<FnWindowsDeleteString>(
-            GetProcAddress(combase, "WindowsDeleteString"));
+            reinterpret_cast<void*>(GetProcAddress(combase, "WindowsDeleteString")));
         getStringRawBuffer = reinterpret_cast<FnWindowsGetStringRawBuffer>(
-            GetProcAddress(combase, "WindowsGetStringRawBuffer"));
+            reinterpret_cast<void*>(GetProcAddress(combase, "WindowsGetStringRawBuffer")));
 
         return roGetActivationFactory && createString && deleteString && getStringRawBuffer;
     }
@@ -276,7 +276,9 @@ bool AudioEngine::SetProcessOutputDevice(DWORD processId, const std::wstring& de
 
     HSTRING_LOCAL hDevice = nullptr;
     if (!deviceId.empty()) {
-        std::wstring fullPath = L"\\\\?\\SWD#MMDEVAPI#" + deviceId + L"#" + kRenderInterfaceGuid;
+        std::wstring fullPath = (deviceId.rfind(L"\\\\?\\", 0) == 0)
+            ? deviceId
+            : (L"\\\\?\\SWD#MMDEVAPI#" + deviceId + L"#" + kRenderInterfaceGuid);
         if (FAILED(api.createString(fullPath.c_str(), static_cast<UINT32>(fullPath.size()), &hDevice))) {
             return false;
         }
@@ -338,5 +340,5 @@ bool AudioEngine::DeviceIdMatches(const std::wstring& candidate, const std::wstr
     if (candidate.empty() || targetId.empty()) return false;
     std::wstring c = ToLower(candidate);
     std::wstring t = ToLower(targetId);
-    return c == t || c.find(t) != std::wstring::npos;
+    return c == t || c.find(t) != std::wstring::npos || t.find(c) != std::wstring::npos;
 }

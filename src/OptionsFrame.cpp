@@ -53,6 +53,14 @@ enum ControlId : int {
     ID_LBL_TIP                     = 1061,
 };
 
+bool IsAsyncKeyDown(int vk) {
+    return (GetAsyncKeyState(vk) & 0x8000) != 0;
+}
+
+bool IsWinKeyDown() {
+    return IsAsyncKeyDown(VK_LWIN) || IsAsyncKeyDown(VK_RWIN);
+}
+
 bool IsModifierVk(UINT vk) {
     switch (vk) {
         case VK_SHIFT:
@@ -70,6 +78,10 @@ bool IsModifierVk(UINT vk) {
         default:
             return false;
     }
+}
+
+bool IsIgnoredVk(UINT vk) {
+    return vk == 0 || vk == VK_PACKET || vk == VK_PROCESSKEY || vk == 0xFF;
 }
 
 std::wstring FormatVirtualKeyName(BYTE vk, BYTE mods) {
@@ -166,15 +178,17 @@ std::wstring FormatHotkeyDisplay(WORD hotkey) {
     if (mods & HOTKEYF_CONTROL) result += L"Ctrl + ";
     if (mods & HOTKEYF_ALT)     result += L"Alt + ";
     if (mods & HOTKEYF_SHIFT)   result += L"Shift + ";
+    if (mods & kHotkeyModWin)   result += L"Win + ";
     result += FormatVirtualKeyName(vk, mods);
     return result;
 }
 
 std::wstring FormatHeldModifiersPreview() {
     std::wstring result;
-    if (GetKeyState(VK_CONTROL) < 0) result += L"Ctrl + ";
-    if (GetKeyState(VK_MENU) < 0)    result += L"Alt + ";
-    if (GetKeyState(VK_SHIFT) < 0)   result += L"Shift + ";
+    if (IsAsyncKeyDown(VK_CONTROL)) result += L"Ctrl + ";
+    if (IsAsyncKeyDown(VK_MENU))    result += L"Alt + ";
+    if (IsAsyncKeyDown(VK_SHIFT))   result += L"Shift + ";
+    if (IsWinKeyDown())             result += L"Win + ";
     if (!result.empty()) {
         result += L"...";
     }
@@ -187,12 +201,20 @@ struct HotkeyBoxState {
     bool focused = false;
 };
 
+// Thread-local WH_KEYBOARD hook intercepts keystrokes inside GetMessage/PeekMessage
+// BEFORE AIMP's Delphi VCL message loop can swallow or redirect them.
+HHOOK g_keyboardHook = nullptr;
+HWND g_activeHotkeyBox = nullptr;
+
 void CaptureHotkey(HWND hwnd, HotkeyBoxState* state, UINT vk, LPARAM lParam) {
+    if (!state || IsIgnoredVk(vk)) return;
+
     BYTE flags = 0;
-    if (GetKeyState(VK_SHIFT) < 0)   flags |= HOTKEYF_SHIFT;
-    if (GetKeyState(VK_CONTROL) < 0) flags |= HOTKEYF_CONTROL;
-    if (GetKeyState(VK_MENU) < 0)    flags |= HOTKEYF_ALT;
-    if ((lParam & (1 << 24)) != 0)   flags |= HOTKEYF_EXT;
+    if (IsAsyncKeyDown(VK_SHIFT))                      flags |= HOTKEYF_SHIFT;
+    if (IsAsyncKeyDown(VK_CONTROL))                    flags |= HOTKEYF_CONTROL;
+    if (IsAsyncKeyDown(VK_MENU))                       flags |= HOTKEYF_ALT;
+    if (IsWinKeyDown())                                flags |= kHotkeyModWin;
+    if ((static_cast<DWORD>(lParam) & 0x01000000u) != 0) flags |= HOTKEYF_EXT;
 
     state->hotkey = MAKEWORD(static_cast<BYTE>(vk & 0xFF), flags);
     InvalidateRect(hwnd, nullptr, TRUE);
@@ -202,6 +224,85 @@ void CaptureHotkey(HWND hwnd, HotkeyBoxState* state, UINT vk, LPARAM lParam) {
         SendMessageW(parent, WM_COMMAND,
             MAKEWPARAM(GetDlgCtrlID(hwnd), EN_CHANGE),
             reinterpret_cast<LPARAM>(hwnd));
+    }
+}
+
+void UninstallKeyboardHook() {
+    if (g_keyboardHook) {
+        UnhookWindowsHookEx(g_keyboardHook);
+        g_keyboardHook = nullptr;
+    }
+    g_activeHotkeyBox = nullptr;
+}
+
+LRESULT CALLBACK HotkeyKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
+    if (nCode == HC_ACTION && g_activeHotkeyBox && IsWindow(g_activeHotkeyBox)) {
+        auto* state = reinterpret_cast<HotkeyBoxState*>(
+            GetWindowLongPtrW(g_activeHotkeyBox, GWLP_USERDATA));
+        if (state && state->focused) {
+            const UINT vk = static_cast<UINT>(wParam);
+            const DWORD lp = static_cast<DWORD>(lParam);
+            const bool isKeyUp = (lp & 0x80000000u) != 0;
+            const bool isRepeat = (lp & 0x40000000u) != 0;
+
+            // Allow bare Tab / Shift+Tab to move focus normally
+            if (vk == VK_TAB && !IsAsyncKeyDown(VK_CONTROL) &&
+                !IsAsyncKeyDown(VK_MENU) && !IsWinKeyDown()) {
+                return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
+            }
+
+            if (isKeyUp) {
+                // Print Screen often arrives only on key-up on Windows
+                if (vk == VK_SNAPSHOT) {
+                    CaptureHotkey(g_activeHotkeyBox, state, VK_SNAPSHOT, lParam);
+                    return 1;
+                }
+                InvalidateRect(g_activeHotkeyBox, nullptr, TRUE);
+                // Let modifier key-ups pass through so OS/app modifier state never gets stuck
+                if (IsModifierVk(vk)) {
+                    return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
+                }
+                return 1;
+            }
+
+            // Bare Escape cancels focus without closing AIMP's Preferences dialog
+            if (vk == VK_ESCAPE && !IsAsyncKeyDown(VK_CONTROL) &&
+                !IsAsyncKeyDown(VK_MENU) && !IsAsyncKeyDown(VK_SHIFT) && !IsWinKeyDown()) {
+                HWND parent = GetParent(g_activeHotkeyBox);
+                if (parent) {
+                    SetFocus(parent);
+                }
+                return 1;
+            }
+
+            // Pure modifier key: repaint live modifier preview ("Ctrl + Alt + ...")
+            if (IsModifierVk(vk)) {
+                if (!isRepeat) {
+                    InvalidateRect(g_activeHotkeyBox, nullptr, TRUE);
+                }
+                return 1;
+            }
+
+            // Non-modifier key: capture the hotkey and consume the message
+            if (!IsIgnoredVk(vk)) {
+                CaptureHotkey(g_activeHotkeyBox, state, vk, lParam);
+            }
+            return 1;
+        }
+    }
+    return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
+}
+
+void InstallKeyboardHook(HWND hwnd) {
+    UninstallKeyboardHook();
+    g_activeHotkeyBox = hwnd;
+    g_keyboardHook = SetWindowsHookExW(
+        WH_KEYBOARD,
+        &HotkeyKeyboardHookProc,
+        nullptr,
+        GetCurrentThreadId());
+    if (!g_keyboardHook) {
+        g_activeHotkeyBox = nullptr;
     }
 }
 
@@ -217,6 +318,13 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             return TRUE;
         }
         case WM_NCDESTROY: {
+            if (g_activeHotkeyBox == hwnd) {
+                UninstallKeyboardHook();
+            }
+            if (state && state->focused && state->owner) {
+                state->focused = false;
+                state->owner->OnHotkeyBoxFocusChanged(false);
+            }
             delete state;
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             return 0;
@@ -231,6 +339,9 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case HKM_GETHOTKEY: {
             return state ? static_cast<LRESULT>(state->hotkey) : 0;
         }
+        case WM_MOUSEACTIVATE: {
+            return MA_ACTIVATE;
+        }
         case WM_LBUTTONDOWN: {
             SetFocus(hwnd);
             return 0;
@@ -238,13 +349,24 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_SETFOCUS: {
             if (state) {
                 state->focused = true;
+                InstallKeyboardHook(hwnd);
+                if (state->owner) {
+                    state->owner->OnHotkeyBoxFocusChanged(true);
+                }
                 InvalidateRect(hwnd, nullptr, TRUE);
             }
             return 0;
         }
         case WM_KILLFOCUS: {
+            if (g_activeHotkeyBox == hwnd) {
+                UninstallKeyboardHook();
+            }
             if (state) {
+                const bool wasFocused = state->focused;
                 state->focused = false;
+                if (wasFocused && state->owner) {
+                    state->owner->OnHotkeyBoxFocusChanged(false);
+                }
                 InvalidateRect(hwnd, nullptr, TRUE);
             }
             return 0;
@@ -253,7 +375,7 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             if (lParam) {
                 const auto* m = reinterpret_cast<const MSG*>(lParam);
                 if (m->message == WM_KEYDOWN && m->wParam == VK_TAB &&
-                    (GetKeyState(VK_CONTROL) >= 0) && (GetKeyState(VK_MENU) >= 0)) {
+                    !IsAsyncKeyDown(VK_CONTROL) && !IsAsyncKeyDown(VK_MENU) && !IsWinKeyDown()) {
                     return 0;
                 }
             }
@@ -262,21 +384,20 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             if (!state) return 0;
+            // Fallback when WH_KEYBOARD hook is unavailable or a synthetic WM_KEYDOWN is sent
             UINT vk = static_cast<UINT>(wParam);
 
-            // Allow bare Tab to move focus normally
-            if (vk == VK_TAB && GetKeyState(VK_CONTROL) >= 0 && GetKeyState(VK_MENU) >= 0) {
+            if (vk == VK_TAB && !IsAsyncKeyDown(VK_CONTROL) &&
+                !IsAsyncKeyDown(VK_MENU) && !IsWinKeyDown()) {
                 return DefWindowProcW(hwnd, msg, wParam, lParam);
             }
 
-            // Bare Escape cancels focus without binding Esc accidentally
-            if (vk == VK_ESCAPE && GetKeyState(VK_CONTROL) >= 0 &&
-                GetKeyState(VK_MENU) >= 0 && GetKeyState(VK_SHIFT) >= 0) {
+            if (vk == VK_ESCAPE && !IsAsyncKeyDown(VK_CONTROL) &&
+                !IsAsyncKeyDown(VK_MENU) && !IsAsyncKeyDown(VK_SHIFT) && !IsWinKeyDown()) {
                 SetFocus(GetParent(hwnd));
                 return 0;
             }
 
-            // Pure modifier key: repaint live modifier preview
             if (IsModifierVk(vk)) {
                 InvalidateRect(hwnd, nullptr, TRUE);
                 return 0;
@@ -288,7 +409,6 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
         case WM_KEYUP:
         case WM_SYSKEYUP: {
             if (!state) return 0;
-            // Print Screen often arrives only as WM_KEYUP on Windows
             if (wParam == VK_SNAPSHOT) {
                 CaptureHotkey(hwnd, state, VK_SNAPSHOT, lParam);
                 return 0;
@@ -316,13 +436,14 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             HBRUSH bgBrush = owner ? owner->GetInputBgBrush() : GetSysColorBrush(COLOR_WINDOW);
             COLORREF textColor = owner ? owner->GetTextColor() : GetSysColor(COLOR_WINDOWTEXT);
             COLORREF mutedColor = owner ? owner->GetMutedTextColor() : GetSysColor(COLOR_GRAYTEXT);
-            COLORREF borderColor = (state && state->focused)
+            const bool isFocused = (state && state->focused);
+            COLORREF borderColor = isFocused
                 ? RGB(0, 120, 215)
                 : (owner ? owner->GetDividerColor() : GetSysColor(COLOR_WINDOWFRAME));
 
             FillRect(hdc, &rc, bgBrush ? bgBrush : GetSysColorBrush(COLOR_WINDOW));
 
-            HPEN borderPen = CreatePen(PS_SOLID, 1, borderColor);
+            HPEN borderPen = CreatePen(PS_SOLID, isFocused ? 2 : 1, borderColor);
             HGDIOBJ oldPen = SelectObject(hdc, borderPen);
             HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
@@ -333,7 +454,7 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             std::wstring displayText;
             bool useMuted = false;
 
-            if (state && state->focused) {
+            if (isFocused) {
                 std::wstring preview = FormatHeldModifiersPreview();
                 if (!preview.empty()) {
                     displayText = preview;
@@ -431,7 +552,8 @@ UINT QueryWindowDpi(HWND hwnd) {
     using FnGetDpiForWindow = UINT(WINAPI*)(HWND);
     HMODULE user32 = GetModuleHandleW(L"user32.dll");
     if (user32) {
-        auto fn = reinterpret_cast<FnGetDpiForWindow>(GetProcAddress(user32, "GetDpiForWindow"));
+        auto fn = reinterpret_cast<FnGetDpiForWindow>(
+            reinterpret_cast<void*>(GetProcAddress(user32, "GetDpiForWindow")));
         if (fn && hwnd) {
             UINT d = fn(hwnd);
             if (d >= 96) return d;
@@ -450,7 +572,7 @@ void ApplyFont(HWND hwnd, HFONT font) {
 }
 
 void ToggleCheckbox(HWND chk) {
-    if (!chk) return;
+    if (!chk || !IsWindowEnabled(chk)) return;
     LRESULT state = SendMessageW(chk, BM_GETCHECK, 0, 0);
     SendMessageW(chk, BM_SETCHECK, (state == BST_CHECKED) ? BST_UNCHECKED : BST_CHECKED, 0);
 }
@@ -464,20 +586,112 @@ OptionsFrame::~OptionsFrame() {
     DestroyFrame();
 }
 
+void OptionsFrame::Detach() {
+    plugin_ = nullptr;
+    core_ = nullptr;
+}
+
+void OptionsFrame::UnregisterWindowClasses(HINSTANCE hInst) {
+    if (!hInst) return;
+    UnregisterClassW(kHotkeyBoxClassName, hInst);
+    UnregisterClassW(kOptionsClassName, hInst);
+}
+
 HRESULT WINAPI OptionsFrame::QueryInterface(REFIID riid, LPVOID* ppvObj) {
     if (!ppvObj) return E_POINTER;
-    if (riid == IID_IAIMPOptionsDialogFrame) {
+    if (riid == IID_IUnknown || riid == IID_IAIMPOptionsDialogFrame) {
         *ppvObj = static_cast<IAIMPOptionsDialogFrame*>(this);
         AddRef();
         return S_OK;
     }
-    return AimpUnknown<IAIMPOptionsDialogFrame>::QueryInterface(riid, ppvObj);
+    if (riid == IID_IAIMPOptionsDialogFrameKeyboardHelper) {
+        *ppvObj = static_cast<IAIMPOptionsDialogFrameKeyboardHelper*>(this);
+        AddRef();
+        return S_OK;
+    }
+    if (riid == IID_IAIMPOptionsDialogFrameKeyboardHelper2) {
+        *ppvObj = static_cast<IAIMPOptionsDialogFrameKeyboardHelper2*>(this);
+        AddRef();
+        return S_OK;
+    }
+    *ppvObj = nullptr;
+    return E_NOINTERFACE;
+}
+
+ULONG WINAPI OptionsFrame::AddRef() {
+    return static_cast<ULONG>(++refCount_);
+}
+
+ULONG WINAPI OptionsFrame::Release() {
+    ULONG count = static_cast<ULONG>(--refCount_);
+    if (count == 0) {
+        delete this;
+    }
+    return count;
 }
 
 HRESULT WINAPI OptionsFrame::GetName(IAIMPString** S) {
     if (!S) return E_POINTER;
     *S = AimpStringHelper::Create(core_, L"Audio Switcher");
     return (*S) ? S_OK : E_OUTOFMEMORY;
+}
+
+BOOL WINAPI OptionsFrame::DialogChar(WCHAR /*CharCode*/, INT32 /*Unused*/) {
+    // Prevent AIMP Preferences mnemonics from stealing keystrokes while recording a hotkey
+    return IsHotkeyBoxFocused() ? TRUE : FALSE;
+}
+
+BOOL WINAPI OptionsFrame::DialogKey(WORD CharCode, INT32 /*Unused*/) {
+    if (IsHotkeyBoxFocused()) {
+        if (CharCode == VK_TAB && !IsAsyncKeyDown(VK_CONTROL) &&
+            !IsAsyncKeyDown(VK_MENU) && !IsWinKeyDown()) {
+            return FALSE;
+        }
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL WINAPI OptionsFrame::SelectFirstControl() {
+    if (!hwnd_) return FALSE;
+    HWND first = GetNextDlgTabItem(hwnd_, nullptr, FALSE);
+    if (first) {
+        SetFocus(first);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL WINAPI OptionsFrame::SelectNextControl(BOOL FindForward, BOOL /*CheckTabStop*/) {
+    if (!hwnd_) return FALSE;
+    HWND cur = GetFocus();
+    HWND next = GetNextDlgTabItem(hwnd_, cur, FindForward ? FALSE : TRUE);
+    if (next && next != cur) {
+        SetFocus(next);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+BOOL WINAPI OptionsFrame::SelectLastControl() {
+    if (!hwnd_) return FALSE;
+    HWND last = GetNextDlgTabItem(hwnd_, nullptr, TRUE);
+    if (last) {
+        SetFocus(last);
+        return TRUE;
+    }
+    return FALSE;
+}
+
+bool OptionsFrame::IsHotkeyBoxFocused() const {
+    HWND focused = GetFocus();
+    return focused && (focused == hkAimp_ || focused == hkSystem_);
+}
+
+void OptionsFrame::OnHotkeyBoxFocusChanged(bool focused) {
+    if (plugin_) {
+        plugin_->SetGlobalHotkeysSuspended(focused);
+    }
 }
 
 int OptionsFrame::Scale(int px) const {
@@ -571,7 +785,7 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
     int height = (parentRect.bottom - parentRect.top) > 0 ? (parentRect.bottom - parentRect.top) : Scale(450);
 
     hwnd_ = CreateWindowExW(
-        0, kOptionsClassName, L"",
+        WS_EX_CONTROLPARENT, kOptionsClassName, L"",
         WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_VSCROLL,
         0, 0, width, height,
         ParentWnd, nullptr, hInst, this);
@@ -676,7 +890,7 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
     ApplyThemeToControl(btnClearHkSystem_, false);
 
     lblHkStatus_ = makeLabel(
-        L"Click a box and press any key combo. Works anywhere in Windows, even when AIMP is unfocused.",
+        L"Click a box and press any key combo (Esc to cancel). Works anywhere in Windows.",
         ID_LBL_HK_STATUS);
 
     // --- Action buttons ---
@@ -709,10 +923,12 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
     return hwnd_;
 }
 
-void OptionsFrame::UpdateScrollBar(int clientHeight) {
-    if (!hwnd_) return;
+bool OptionsFrame::UpdateScrollBar(int clientHeight) {
+    if (!hwnd_) return false;
     int maxScroll = std::max(0, contentHeight_ - clientHeight);
-    scrollY_ = std::clamp(scrollY_, 0, maxScroll);
+    int clamped = std::clamp(scrollY_, 0, maxScroll);
+    bool changed = (clamped != scrollY_);
+    scrollY_ = clamped;
 
     SCROLLINFO si{};
     si.cbSize = sizeof(si);
@@ -723,6 +939,7 @@ void OptionsFrame::UpdateScrollBar(int clientHeight) {
     si.nPos = scrollY_;
     SetScrollInfo(hwnd_, SB_VERT, &si, TRUE);
     ShowScrollBar(hwnd_, SB_VERT, maxScroll > 0 ? TRUE : FALSE);
+    return changed;
 }
 
 void OptionsFrame::LayoutControls(int clientWidth, int clientHeight) {
@@ -734,7 +951,7 @@ void OptionsFrame::LayoutControls(int clientWidth, int clientHeight) {
     const int clearBtnW = Scale(58);
     const int gap = Scale(8);
 
-    // First compute layout in un-scrolled coordinates, then apply -scrollY_
+    // Position all controls using current scrollY_
     int y = Scale(8) - scrollY_;
     const int yOrigin = y;
 
@@ -829,16 +1046,67 @@ void OptionsFrame::LayoutControls(int clientWidth, int clientHeight) {
     y += Scale(32);
 
     contentHeight_ = (y - yOrigin) + Scale(8);
-    UpdateScrollBar(clientHeight);
+    if (UpdateScrollBar(clientHeight)) {
+        // Re-layout once with the clamped scrollY_
+        LayoutControls(clientWidth, clientHeight);
+        return;
+    }
 
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
 
+void OptionsFrame::ClearChildHandles() {
+    lblHeadphones_ = nullptr;
+    comboHeadphones_ = nullptr;
+    lblSpeaker_ = nullptr;
+    comboSpeaker_ = nullptr;
+
+    chkWinVol_ = nullptr;
+    lblChkWinVol_ = nullptr;
+    chkHeadphonesVol_ = nullptr;
+    lblChkHeadphonesVol_ = nullptr;
+    sliderHeadphonesVol_ = nullptr;
+    lblHeadphonesVol_ = nullptr;
+    chkSpeakerVol_ = nullptr;
+    lblChkSpeakerVol_ = nullptr;
+    sliderSpeakerVol_ = nullptr;
+    lblSpeakerVol_ = nullptr;
+
+    chkAimpVol_ = nullptr;
+    lblChkAimpVol_ = nullptr;
+    lblAimpHeadphonesVolText_ = nullptr;
+    sliderAimpHeadphonesVol_ = nullptr;
+    lblAimpHeadphonesVol_ = nullptr;
+    lblAimpSpeakerVolText_ = nullptr;
+    sliderAimpSpeakerVol_ = nullptr;
+    lblAimpSpeakerVol_ = nullptr;
+
+    lblHkAimp_ = nullptr;
+    hkAimp_ = nullptr;
+    btnClearHkAimp_ = nullptr;
+    lblHkSystem_ = nullptr;
+    hkSystem_ = nullptr;
+    btnClearHkSystem_ = nullptr;
+    lblHkStatus_ = nullptr;
+
+    btnRefresh_ = nullptr;
+    btnTestAimp_ = nullptr;
+    btnTestSystem_ = nullptr;
+    lblTip_ = nullptr;
+}
+
 void WINAPI OptionsFrame::DestroyFrame() {
+    if (g_activeHotkeyBox && (g_activeHotkeyBox == hkAimp_ || g_activeHotkeyBox == hkSystem_)) {
+        UninstallKeyboardHook();
+    }
+    if (plugin_) {
+        plugin_->SetGlobalHotkeysSuspended(false);
+    }
     if (hwnd_) {
         DestroyWindow(hwnd_);
         hwnd_ = nullptr;
     }
+    ClearChildHandles();
     if (font_) { DeleteObject(font_); font_ = nullptr; }
     if (boldFont_) { DeleteObject(boldFont_); boldFont_ = nullptr; }
     if (bgBrush_) { DeleteObject(bgBrush_); bgBrush_ = nullptr; }
@@ -853,6 +1121,9 @@ void WINAPI OptionsFrame::Notification(int ID) {
             break;
         case AIMP_SERVICE_OPTIONSDIALOG_NOTIFICATION_SAVE:
             SaveToConfig();
+            break;
+        case AIMP_SERVICE_OPTIONSDIALOG_NOTIFICATION_RESET:
+            ResetToDefaults();
             break;
         default:
             break;
@@ -979,13 +1250,13 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
             // Clickable checkbox labels
             if (code == STN_CLICKED) {
-                if (ctrlId == ID_LBL_CHK_HEADPHONES_VOL) {
+                if (ctrlId == ID_LBL_CHK_HEADPHONES_VOL && IsWindowEnabled(chkHeadphonesVol_)) {
                     ToggleCheckbox(chkHeadphonesVol_);
                     UpdateVolumeLabels();
                     NotifyModified();
                     return 0;
                 }
-                if (ctrlId == ID_LBL_CHK_SPEAKER_VOL) {
+                if (ctrlId == ID_LBL_CHK_SPEAKER_VOL && IsWindowEnabled(chkSpeakerVol_)) {
                     ToggleCheckbox(chkSpeakerVol_);
                     UpdateVolumeLabels();
                     NotifyModified();
@@ -1016,9 +1287,14 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 return 0;
             }
             if (ctrlId == ID_BTN_REFRESH && code == BN_CLICKED) {
-                SaveToConfig();
-                PopulateDevices();
-                LoadFromConfig();
+                // Preserve current in-memory selections without prematurely saving to disk
+                std::wstring selHeadphones = ReadComboDeviceId(comboHeadphones_);
+                std::wstring selSpeaker = ReadComboDeviceId(comboSpeaker_);
+                loading_ = true;
+                PopulateDevices(selHeadphones, selSpeaker);
+                SelectComboDeviceId(comboHeadphones_, selHeadphones);
+                SelectComboDeviceId(comboSpeaker_, selSpeaker);
+                loading_ = false;
                 return 0;
             }
             if (ctrlId == ID_BTN_TEST_AIMP && code == BN_CLICKED) {
@@ -1085,8 +1361,53 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
     return DefWindowProcW(hwnd, msg, wParam, lParam);
 }
 
-void OptionsFrame::PopulateDevices() {
+std::wstring OptionsFrame::ReadComboDeviceId(HWND combo) const {
+    if (!combo) return L"";
+    LRESULT sel = SendMessageW(combo, CB_GETCURSEL, 0, 0);
+    if (sel > 0 && static_cast<size_t>(sel - 1) < devices_.size()) {
+        return devices_[static_cast<size_t>(sel - 1)].id;
+    }
+    return L"";
+}
+
+void OptionsFrame::SelectComboDeviceId(HWND combo, const std::wstring& targetId) {
+    if (!combo) return;
+    int selIndex = 0;
+    for (size_t i = 0; i < devices_.size(); ++i) {
+        if (AudioEngine::DeviceIdMatches(devices_[i].id, targetId)) {
+            selIndex = static_cast<int>(i) + 1;
+            break;
+        }
+    }
+    SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(selIndex), 0);
+}
+
+void OptionsFrame::PopulateDevices(
+    const std::wstring& preserveHeadphonesId,
+    const std::wstring& preserveSpeakerId) {
     devices_ = AudioEngine::EnumerateOutputDevices();
+
+    // Preserve configured/selected devices that are temporarily disconnected (e.g. BT speaker off)
+    auto ensurePreserved = [&](const std::wstring& savedId) {
+        if (savedId.empty()) return;
+        for (const auto& dev : devices_) {
+            if (AudioEngine::DeviceIdMatches(dev.id, savedId)) return;
+        }
+        AudioDeviceInfo offline;
+        offline.id = savedId;
+        std::wstring name = AudioEngine::GetDeviceFriendlyName(savedId);
+        offline.friendlyName = (name.empty() ? L"Saved Device" : name) + L" (Disconnected)";
+        devices_.push_back(std::move(offline));
+    };
+
+    if (!preserveHeadphonesId.empty() || !preserveSpeakerId.empty()) {
+        ensurePreserved(preserveHeadphonesId);
+        ensurePreserved(preserveSpeakerId);
+    } else if (plugin_) {
+        const PluginConfig& cfg = plugin_->GetConfig();
+        ensurePreserved(cfg.headphonesDeviceId);
+        ensurePreserved(cfg.speakerDeviceId);
+    }
 
     auto fillCombo = [&](HWND combo) {
         if (!combo) return;
@@ -1103,25 +1424,13 @@ void OptionsFrame::PopulateDevices() {
 }
 
 void OptionsFrame::LoadFromConfig() {
-    if (!plugin_) return;
+    if (!plugin_ || !hwnd_) return;
     loading_ = true;
 
     const PluginConfig& cfg = plugin_->GetConfig();
 
-    auto selectById = [&](HWND combo, const std::wstring& targetId) {
-        if (!combo) return;
-        int selIndex = 0;
-        for (size_t i = 0; i < devices_.size(); ++i) {
-            if (AudioEngine::DeviceIdMatches(devices_[i].id, targetId)) {
-                selIndex = static_cast<int>(i) + 1;
-                break;
-            }
-        }
-        SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(selIndex), 0);
-    };
-
-    selectById(comboHeadphones_, cfg.headphonesDeviceId);
-    selectById(comboSpeaker_, cfg.speakerDeviceId);
+    SelectComboDeviceId(comboHeadphones_, cfg.headphonesDeviceId);
+    SelectComboDeviceId(comboSpeaker_, cfg.speakerDeviceId);
 
     SendMessageW(chkWinVol_, BM_SETCHECK, cfg.applyToWindowsEndpoint ? BST_CHECKED : BST_UNCHECKED, 0);
     SendMessageW(chkHeadphonesVol_, BM_SETCHECK, cfg.applyHeadphonesVolume ? BST_CHECKED : BST_UNCHECKED, 0);
@@ -1138,24 +1447,54 @@ void OptionsFrame::LoadFromConfig() {
     SendMessageW(hkSystem_, HKM_SETHOTKEY, cfg.systemGlobalHotkey, 0);
 
     UpdateVolumeLabels();
+    UpdateHotkeyStatus(
+        plugin_->IsAimpHotkeyOk(),
+        plugin_->IsSystemHotkeyOk(),
+        cfg.aimpGlobalHotkey,
+        cfg.systemGlobalHotkey);
     loading_ = false;
 }
 
+void OptionsFrame::ResetToDefaults() {
+    if (!hwnd_) return;
+    loading_ = true;
+
+    PluginConfig defaults;
+    SelectComboDeviceId(comboHeadphones_, defaults.headphonesDeviceId);
+    SelectComboDeviceId(comboSpeaker_, defaults.speakerDeviceId);
+
+    SendMessageW(chkWinVol_, BM_SETCHECK, defaults.applyToWindowsEndpoint ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(chkHeadphonesVol_, BM_SETCHECK, defaults.applyHeadphonesVolume ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(sliderHeadphonesVol_, TBM_SETPOS, TRUE, defaults.headphonesVolume);
+
+    SendMessageW(chkSpeakerVol_, BM_SETCHECK, defaults.applySpeakerVolume ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(sliderSpeakerVol_, TBM_SETPOS, TRUE, defaults.speakerVolume);
+
+    SendMessageW(chkAimpVol_, BM_SETCHECK, defaults.applyToAimpVolume ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(sliderAimpHeadphonesVol_, TBM_SETPOS, TRUE, defaults.aimpHeadphonesVolume);
+    SendMessageW(sliderAimpSpeakerVol_, TBM_SETPOS, TRUE, defaults.aimpSpeakerVolume);
+
+    SendMessageW(hkAimp_, HKM_SETHOTKEY, defaults.aimpGlobalHotkey, 0);
+    SendMessageW(hkSystem_, HKM_SETHOTKEY, defaults.systemGlobalHotkey, 0);
+
+    UpdateVolumeLabels();
+    UpdateHotkeyStatus(true, true, 0, 0);
+    loading_ = false;
+    NotifyModified();
+}
+
 void OptionsFrame::SaveToConfig() {
-    if (!plugin_) return;
+    if (!plugin_ || !hwnd_) return;
+
+    // Exit hotkey recording cleanly before re-registering global hotkeys
+    if (IsHotkeyBoxFocused()) {
+        SetFocus(hwnd_);
+    }
+
     PluginConfig& cfg = plugin_->GetConfigMutable();
 
-    auto readComboId = [&](HWND combo) -> std::wstring {
-        if (!combo) return L"";
-        LRESULT sel = SendMessageW(combo, CB_GETCURSEL, 0, 0);
-        if (sel > 0 && static_cast<size_t>(sel - 1) < devices_.size()) {
-            return devices_[static_cast<size_t>(sel - 1)].id;
-        }
-        return L"";
-    };
-
-    cfg.headphonesDeviceId     = readComboId(comboHeadphones_);
-    cfg.speakerDeviceId        = readComboId(comboSpeaker_);
+    cfg.headphonesDeviceId     = ReadComboDeviceId(comboHeadphones_);
+    cfg.speakerDeviceId        = ReadComboDeviceId(comboSpeaker_);
     cfg.applyToWindowsEndpoint = (SendMessageW(chkWinVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.applyHeadphonesVolume  = (SendMessageW(chkHeadphonesVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
     cfg.headphonesVolume       = static_cast<int>(SendMessageW(sliderHeadphonesVol_, TBM_GETPOS, 0, 0));
@@ -1172,7 +1511,7 @@ void OptionsFrame::SaveToConfig() {
     bool aimpOk = true;
     bool systemOk = true;
     plugin_->ApplyGlobalHotkeys(&aimpOk, &systemOk);
-    UpdateHotkeyStatus(aimpOk, systemOk);
+    UpdateHotkeyStatus(aimpOk, systemOk, cfg.aimpGlobalHotkey, cfg.systemGlobalHotkey);
 }
 
 void OptionsFrame::NotifyModified() {
@@ -1184,6 +1523,7 @@ void OptionsFrame::NotifyModified() {
 }
 
 void OptionsFrame::UpdateVolumeLabels() {
+    if (!hwnd_) return;
     const bool winMasterEnabled = (SendMessageW(chkWinVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
     const bool aimpEnabled = (SendMessageW(chkAimpVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
@@ -1223,15 +1563,25 @@ void OptionsFrame::UpdateVolumeLabels() {
     }
 }
 
-void OptionsFrame::UpdateHotkeyStatus(bool aimpOk, bool systemOk) {
+void OptionsFrame::UpdateHotkeyStatus(bool aimpOk, bool systemOk, WORD aimpHotkey, WORD systemHotkey) {
     if (!lblHkStatus_) return;
-    if (!aimpOk && !systemOk) {
-        SetWindowTextW(lblHkStatus_, L"Warning: Both hotkeys are already in use by another app. Try different combos.");
+    if (aimpHotkey == 0 && systemHotkey == 0) {
+        SetWindowTextW(lblHkStatus_,
+            L"Click a box and press any key combo (Esc to cancel). Works anywhere in Windows.");
+    } else if (aimpHotkey != 0 && aimpHotkey == systemHotkey) {
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: Both actions use the same hotkey. Choose two different key combos.");
+    } else if (!aimpOk && !systemOk) {
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: Both hotkeys are already in use by another app. Try different combos.");
     } else if (!aimpOk) {
-        SetWindowTextW(lblHkStatus_, L"Warning: AIMP-only hotkey is already in use by another app. Try another combo.");
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: AIMP-only hotkey is already in use by another app. Try another combo.");
     } else if (!systemOk) {
-        SetWindowTextW(lblHkStatus_, L"Warning: System-wide hotkey is already in use by another app. Try another combo.");
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: System-wide hotkey is already in use by another app. Try another combo.");
     } else {
-        SetWindowTextW(lblHkStatus_, L"Global hotkeys active — work anywhere in Windows, even when AIMP is unfocused.");
+        SetWindowTextW(lblHkStatus_,
+            L"Global hotkeys active — work anywhere in Windows, even when AIMP is unfocused.");
     }
 }

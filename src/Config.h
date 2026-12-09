@@ -4,6 +4,9 @@
 #include <windows.h>
 #include "apiCore.h"
 
+// Extra modifier flag bit stored in HIBYTE of hotkey WORD alongside HOTKEYF_* (bits 0..3)
+constexpr BYTE kHotkeyModWin = 0x10;
+
 struct PluginConfig {
     std::wstring headphonesDeviceId;
     std::wstring speakerDeviceId;
@@ -22,7 +25,7 @@ struct PluginConfig {
     bool applyToWindowsEndpoint = true;
     bool applyToAimpVolume = false;
 
-    // Global hotkeys encoded as HOTKEY_CLASSW WORD: LOBYTE = VK, HIBYTE = HOTKEYF_*
+    // Global hotkeys encoded as HOTKEY_CLASSW WORD: LOBYTE = VK, HIBYTE = HOTKEYF_* | kHotkeyModWin
     WORD aimpGlobalHotkey = 0;
     WORD systemGlobalHotkey = 0;
 
