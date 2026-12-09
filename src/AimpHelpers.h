@@ -48,7 +48,10 @@ public:
         if (!core) return nullptr;
         IAIMPString* str = nullptr;
         if (SUCCEEDED(core->CreateObject(IID_IAIMPString, reinterpret_cast<void**>(&str))) && str) {
-            str->SetData(const_cast<PWCHAR>(text.c_str()), static_cast<int>(text.size()));
+            if (FAILED(str->SetData(const_cast<PWCHAR>(text.c_str()), static_cast<int>(text.size())))) {
+                str->Release();
+                return nullptr;
+            }
         }
         return str;
     }
@@ -90,8 +93,10 @@ public:
     explicit operator bool() const { return ptr_ != nullptr; }
 
     void Reset(T* p = nullptr) {
-        if (ptr_) ptr_->Release();
+        if (ptr_ == p) return;
+        T* old = ptr_;
         ptr_ = p;
+        if (old) old->Release();
     }
 
     T* Detach() {

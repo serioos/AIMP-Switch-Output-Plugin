@@ -4,7 +4,7 @@ Native C++ AIMP plugin for Windows 11 that adds two global hotkeys (working even
 
 1. **Toggle AIMP-Only Output** — Switches audio output for **only AIMP** between your Headphones and Bluetooth Speaker using Windows 11's per-app audio routing (`Windows.Media.Internal.AudioPolicyConfig`).
 2. **Toggle System Output (Excluding AIMP)** — Switches **all other Windows system audio** between your Headphones and Bluetooth Speaker (`IPolicyConfig::SetDefaultEndpoint`) while keeping AIMP's current playing output device untouched.
-3. **Ear-Safe Volume Protection (Windows + AIMP)** — Applies your configured Windows device master volume and dedicated AIMP internal player volume (separate Headphones and Bluetooth Speaker sliders, applied on AIMP switch only) **before** switching output.
+3. **Ear-Safe Volume Protection (Windows + AIMP)** — Applies your configured Windows device master volume **before** switching output, and applies dedicated AIMP internal player volume (separate Headphones and Bluetooth Speaker sliders, applied on AIMP switch only) using ear-safe ordering (lowering before switching, raising after switching).
 4. **AIMP-Matched Settings UI** — Automatically detects AIMP's Preferences background color and dark/light theme with DPI scaling and theme-aware custom hotkey boxes.
 
 ---
@@ -43,5 +43,5 @@ This repository includes `.github/workflows/build.yml`, which automatically comp
 4. Open **Preferences → Plugins → Audio Switcher**:
    - Select your **Headphones (Device A)** and **Bluetooth Speaker (Device B)**.
    - Set your Windows master safe volume levels and your dedicated AIMP internal player volume levels for Headphones and Bluetooth Speaker.
-   - Under **Global Hotkeys (Works Anywhere)**, click each hotkey box and press your preferred key combo (e.g., `Ctrl+Alt+1` and `Ctrl+Alt+2`). These use native Windows `RegisterHotKey` so they work even when AIMP is unfocused or minimized.
+   - Under **Global Hotkeys (Works Anywhere)**, click each hotkey box and press your preferred key combo (e.g., `Ctrl+Alt+1` and `Ctrl+Alt+2`). Standard combos use native Windows `RegisterHotKey`; `Ctrl+Break` / `Ctrl+Pause` uses a `WH_KEYBOARD_LL` hook fallback (note: due to Windows UIPI, a low-level hook cannot intercept keys while an elevated Administrator window has focus unless AIMP is also elevated).
    - Click **Apply**.

@@ -2,10 +2,38 @@
 
 #include <string>
 #include <windows.h>
+#include <commctrl.h>
 #include "apiCore.h"
 
 // Extra modifier flag bit stored in HIBYTE of hotkey WORD alongside HOTKEYF_* (bits 0..3)
 constexpr BYTE kHotkeyModWin = 0x10;
+constexpr BYTE kHotkeyModifierMask = HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT | kHotkeyModWin;
+
+enum class HotkeyRegStatus {
+    Unassigned,
+    Ok,
+    Duplicate,
+    InUseByOtherApp,
+    SystemError
+};
+
+inline bool HotkeysEquivalent(WORD a, WORD b) {
+    const BYTE vkA = LOBYTE(a);
+    const BYTE vkB = LOBYTE(b);
+    if (vkA == 0 || vkB == 0) return false;
+
+    const BYTE modsA = HIBYTE(a) & kHotkeyModifierMask;
+    const BYTE modsB = HIBYTE(b) & kHotkeyModifierMask;
+    if (modsA != modsB) return false;
+    if (vkA == vkB) return true;
+
+    if ((modsA & HOTKEYF_CONTROL) != 0 &&
+        (vkA == VK_CANCEL || vkA == VK_PAUSE) &&
+        (vkB == VK_CANCEL || vkB == VK_PAUSE)) {
+        return true;
+    }
+    return false;
+}
 
 struct PluginConfig {
     std::wstring headphonesDeviceId;

@@ -7,22 +7,32 @@
 
 #include <commctrl.h>
 #include <algorithm>
+#include <cmath>
 
 namespace {
+
+struct SrwExclusiveLock {
+    SRWLOCK& lock;
+    explicit SrwExclusiveLock(SRWLOCK& l) : lock(l) { AcquireSRWLockExclusive(&lock); }
+    ~SrwExclusiveLock() { ReleaseSRWLockExclusive(&lock); }
+    SrwExclusiveLock(const SrwExclusiveLock&) = delete;
+    SrwExclusiveLock& operator=(const SrwExclusiveLock&) = delete;
+};
 
 HINSTANCE g_hInstance = nullptr;
 AudioSwitcherPlugin* g_pluginInstance = nullptr;
 HHOOK g_llKeyboardHook = nullptr;
 bool g_llAimpHeld = false;
 bool g_llSystemHeld = false;
-ULONGLONG g_lastAimpToggleTick = 0;
-ULONGLONG g_lastSystemToggleTick = 0;
+bool g_llConsumedKeyDown = false;
 constexpr ULONGLONG kToggleDebounceMs = 250;
 
 constexpr wchar_t kHotkeyWndClass[] = L"AimpAudioSwitcherGlobalHotkeyWnd";
 constexpr int kHotkeyIdAimp = 1;
 constexpr int kHotkeyIdSystem = 2;
-constexpr BYTE kModifierMask = HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT | kHotkeyModWin;
+
+constexpr UINT kMsgSwitchComplete = WM_APP + 1;
+constexpr UINT kMsgSetAimpVolume  = WM_APP + 2;
 
 UINT ConvertHotkeyModifiers(BYTE hotkeyFlags) {
     UINT mods = MOD_NOREPEAT;
@@ -44,24 +54,6 @@ bool NeedsLowLevelHook(WORD hotkey) {
     return false;
 }
 
-bool HotkeysEquivalent(WORD a, WORD b) {
-    const BYTE vkA = LOBYTE(a);
-    const BYTE vkB = LOBYTE(b);
-    if (vkA == 0 || vkB == 0) return false;
-
-    const BYTE modsA = HIBYTE(a) & kModifierMask;
-    const BYTE modsB = HIBYTE(b) & kModifierMask;
-    if (modsA != modsB) return false;
-    if (vkA == vkB) return true;
-
-    if ((modsA & HOTKEYF_CONTROL) != 0 &&
-        (vkA == VK_CANCEL || vkA == VK_PAUSE) &&
-        (vkB == VK_CANCEL || vkB == VK_PAUSE)) {
-        return true;
-    }
-    return false;
-}
-
 BYTE QueryCurrentModifierMask() {
     BYTE mods = 0;
     if ((GetAsyncKeyState(VK_SHIFT) & 0x8000) != 0)   mods |= HOTKEYF_SHIFT;
@@ -75,7 +67,7 @@ BYTE QueryCurrentModifierMask() {
 bool MatchesLowLevelHotkey(WORD hotkey, DWORD vkCode, BYTE curMods) {
     if (!NeedsLowLevelHook(hotkey)) return false;
     const BYTE targetVk = LOBYTE(hotkey);
-    const BYTE targetMods = HIBYTE(hotkey) & kModifierMask;
+    const BYTE targetMods = HIBYTE(hotkey) & kHotkeyModifierMask;
     if (targetMods != curMods) return false;
 
     if (vkCode == targetVk) return true;
@@ -103,6 +95,15 @@ std::wstring FormatVolumeSuffix(bool appliedWin, int winVol, bool appliedAimp, i
 
 } // namespace
 
+struct AudioSwitcherPlugin::SwitchJob {
+    AudioSwitcherPlugin* plugin = nullptr;
+    HWND notifyHwnd = nullptr;
+    PluginConfig cfg;
+    bool isSystem = false;
+    bool havePrevAimpVol = false;
+    float prevAimpVol = 0.0f;
+};
+
 HINSTANCE GetPluginInstance() {
     return g_hInstance;
 }
@@ -116,7 +117,10 @@ BOOL APIENTRY DllMain(HMODULE hModule, DWORD ul_reason_for_call, LPVOID /*lpRese
 }
 
 AudioSwitcherPlugin::AudioSwitcherPlugin() = default;
-AudioSwitcherPlugin::~AudioSwitcherPlugin() = default;
+
+AudioSwitcherPlugin::~AudioSwitcherPlugin() {
+    Finalize();
+}
 
 PWCHAR WINAPI AudioSwitcherPlugin::InfoGet(int Index) {
     switch (Index) {
@@ -141,6 +145,10 @@ DWORD WINAPI AudioSwitcherPlugin::InfoGetCategories() {
 
 HRESULT WINAPI AudioSwitcherPlugin::Initialize(IAIMPCore* Core) {
     if (!Core) return E_POINTER;
+    finalized_.store(false, std::memory_order_release);
+    lastAimpToggleTick_ = 0;
+    lastSystemToggleTick_ = 0;
+
     core_ = Core;
     core_->AddRef();
     g_pluginInstance = this;
@@ -153,14 +161,23 @@ HRESULT WINAPI AudioSwitcherPlugin::Initialize(IAIMPCore* Core) {
 
     // Register Settings page under Preferences -> Plugins -> Audio Switcher
     optionsFrame_ = new OptionsFrame(core_, this);
-    core_->RegisterExtension(
+    HRESULT hr = core_->RegisterExtension(
         IID_IAIMPServiceOptionsDialog,
         static_cast<IAIMPOptionsDialogFrame*>(optionsFrame_));
+    if (FAILED(hr)) {
+        optionsFrame_->Detach();
+        optionsFrame_->Release();
+        optionsFrame_ = nullptr;
+    }
 
     return S_OK;
 }
 
 HRESULT WINAPI AudioSwitcherPlugin::Finalize() {
+    if (finalized_.exchange(true, std::memory_order_acq_rel)) {
+        return S_OK;
+    }
+
     UninstallLowLevelHook();
     DestroyHotkeyWindow();
     if (g_pluginInstance == this) {
@@ -199,7 +216,9 @@ void AudioSwitcherPlugin::CreateHotkeyWindow() {
     wc.lpfnWndProc = &AudioSwitcherPlugin::HotkeyWndProc;
     wc.hInstance = g_hInstance;
     wc.lpszClassName = kHotkeyWndClass;
-    RegisterClassExW(&wc);
+    if (!RegisterClassExW(&wc) && GetLastError() != ERROR_CLASS_ALREADY_EXISTS) {
+        return;
+    }
 
     hotkeyHwnd_ = CreateWindowExW(
         0, kHotkeyWndClass, L"", 0,
@@ -220,6 +239,7 @@ void AudioSwitcherPlugin::InstallLowLevelHook() {
     if (g_llKeyboardHook) return;
     g_llAimpHeld = false;
     g_llSystemHeld = false;
+    g_llConsumedKeyDown = false;
     g_llKeyboardHook = SetWindowsHookExW(
         WH_KEYBOARD_LL,
         &AudioSwitcherPlugin::LowLevelKeyboardProc,
@@ -234,6 +254,7 @@ void AudioSwitcherPlugin::UninstallLowLevelHook() {
     }
     g_llAimpHeld = false;
     g_llSystemHeld = false;
+    g_llConsumedKeyDown = false;
 }
 
 LRESULT CALLBACK AudioSwitcherPlugin::LowLevelKeyboardProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -244,8 +265,13 @@ LRESULT CALLBACK AudioSwitcherPlugin::LowLevelKeyboardProc(int nCode, WPARAM wPa
 
         if (isUp) {
             if (kb->vkCode == VK_CANCEL || kb->vkCode == VK_PAUSE) {
+                const bool swallowUp = g_llConsumedKeyDown;
                 g_llAimpHeld = false;
                 g_llSystemHeld = false;
+                g_llConsumedKeyDown = false;
+                if (swallowUp) {
+                    return 1;
+                }
             }
         } else if (isDown) {
             const BYTE curMods = QueryCurrentModifierMask();
@@ -254,6 +280,7 @@ LRESULT CALLBACK AudioSwitcherPlugin::LowLevelKeyboardProc(int nCode, WPARAM wPa
             if (MatchesLowLevelHotkey(cfg.aimpGlobalHotkey, kb->vkCode, curMods)) {
                 if (!g_llAimpHeld) {
                     g_llAimpHeld = true;
+                    g_llConsumedKeyDown = true;
                     PostMessageW(g_pluginInstance->hotkeyHwnd_, WM_HOTKEY, kHotkeyIdAimp, 0);
                 }
                 return 1;
@@ -261,13 +288,14 @@ LRESULT CALLBACK AudioSwitcherPlugin::LowLevelKeyboardProc(int nCode, WPARAM wPa
             if (MatchesLowLevelHotkey(cfg.systemGlobalHotkey, kb->vkCode, curMods)) {
                 if (!g_llSystemHeld) {
                     g_llSystemHeld = true;
+                    g_llConsumedKeyDown = true;
                     PostMessageW(g_pluginInstance->hotkeyHwnd_, WM_HOTKEY, kHotkeyIdSystem, 0);
                 }
                 return 1;
             }
         }
     }
-    return CallNextHookEx(g_llKeyboardHook, nCode, wParam, lParam);
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
 LRESULT CALLBACK AudioSwitcherPlugin::HotkeyWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lParam) {
@@ -280,16 +308,24 @@ LRESULT CALLBACK AudioSwitcherPlugin::HotkeyWndProc(HWND hwnd, UINT msg, WPARAM 
         self = reinterpret_cast<AudioSwitcherPlugin*>(GetWindowLongPtrW(hwnd, GWLP_USERDATA));
     }
 
-    if (msg == WM_HOTKEY && self) {
-        if (self->hotkeysSuspended_) {
-            return 0;
-        }
-        if (wParam == kHotkeyIdAimp) {
-            self->ToggleAimpOutput();
-            return 0;
-        }
-        if (wParam == kHotkeyIdSystem) {
-            self->ToggleSystemOutput();
+    if (self && !self->finalized_.load(std::memory_order_acquire)) {
+        if (msg == WM_HOTKEY) {
+            if (self->hotkeysSuspended_) {
+                return 0;
+            }
+            if (wParam == kHotkeyIdAimp) {
+                self->ToggleAimpOutput();
+                return 0;
+            }
+            if (wParam == kHotkeyIdSystem) {
+                self->ToggleSystemOutput();
+                return 0;
+            }
+        } else if (msg == kMsgSetAimpVolume) {
+            const int volPercent = std::clamp(static_cast<int>(wParam), 0, 100);
+            return self->SetAimpVolume(static_cast<float>(volPercent) / 100.0f) ? 1 : 0;
+        } else if (msg == kMsgSwitchComplete) {
+            self->OnSwitchComplete();
             return 0;
         }
     }
@@ -311,9 +347,11 @@ void AudioSwitcherPlugin::SetGlobalHotkeysSuspended(bool suspended) {
     }
 }
 
-void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk) {
-    bool aimpOk = true;
-    bool systemOk = true;
+void AudioSwitcherPlugin::ApplyGlobalHotkeys(
+    HotkeyRegStatus* outAimpStatus,
+    HotkeyRegStatus* outSystemStatus) {
+    HotkeyRegStatus aimpStatus = HotkeyRegStatus::Unassigned;
+    HotkeyRegStatus systemStatus = HotkeyRegStatus::Unassigned;
 
     hotkeysSuspended_ = false;
     UninstallLowLevelHook();
@@ -326,8 +364,8 @@ void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk)
     const BYTE sysVk = LOBYTE(config_.systemGlobalHotkey);
 
     if (!hotkeyHwnd_) {
-        if (aimpVk != 0) aimpOk = false;
-        if (sysVk != 0) systemOk = false;
+        if (aimpVk != 0) aimpStatus = HotkeyRegStatus::SystemError;
+        if (sysVk != 0) systemStatus = HotkeyRegStatus::SystemError;
     } else {
         UnregisterHotKey(hotkeyHwnd_, kHotkeyIdAimp);
         UnregisterHotKey(hotkeyHwnd_, kHotkeyIdSystem);
@@ -337,189 +375,309 @@ void AudioSwitcherPlugin::ApplyGlobalHotkeys(bool* outAimpOk, bool* outSystemOk)
         if (aimpVk != 0) {
             if (NeedsLowLevelHook(config_.aimpGlobalHotkey)) {
                 needLlHook = true;
+                aimpStatus = HotkeyRegStatus::Ok;
             } else {
                 UINT mods = ConvertHotkeyModifiers(HIBYTE(config_.aimpGlobalHotkey));
-                aimpOk = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdAimp, mods, aimpVk) != FALSE);
+                aimpStatus = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdAimp, mods, aimpVk) != FALSE)
+                    ? HotkeyRegStatus::Ok
+                    : HotkeyRegStatus::InUseByOtherApp;
             }
         }
 
         if (sysVk != 0) {
             if (HotkeysEquivalent(config_.systemGlobalHotkey, config_.aimpGlobalHotkey)) {
-                systemOk = false;
+                systemStatus = HotkeyRegStatus::Duplicate;
             } else if (NeedsLowLevelHook(config_.systemGlobalHotkey)) {
                 needLlHook = true;
+                systemStatus = HotkeyRegStatus::Ok;
             } else {
                 UINT mods = ConvertHotkeyModifiers(HIBYTE(config_.systemGlobalHotkey));
-                systemOk = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdSystem, mods, sysVk) != FALSE);
+                systemStatus = (RegisterHotKey(hotkeyHwnd_, kHotkeyIdSystem, mods, sysVk) != FALSE)
+                    ? HotkeyRegStatus::Ok
+                    : HotkeyRegStatus::InUseByOtherApp;
             }
         }
 
         if (needLlHook) {
             InstallLowLevelHook();
             if (!g_llKeyboardHook) {
-                if (NeedsLowLevelHook(config_.aimpGlobalHotkey)) aimpOk = false;
-                if (NeedsLowLevelHook(config_.systemGlobalHotkey)) systemOk = false;
+                if (NeedsLowLevelHook(config_.aimpGlobalHotkey) && aimpStatus == HotkeyRegStatus::Ok) {
+                    aimpStatus = HotkeyRegStatus::SystemError;
+                }
+                if (NeedsLowLevelHook(config_.systemGlobalHotkey) && systemStatus == HotkeyRegStatus::Ok) {
+                    systemStatus = HotkeyRegStatus::SystemError;
+                }
             }
         }
     }
 
-    lastAimpHotkeyOk_ = aimpOk;
-    lastSystemHotkeyOk_ = systemOk;
+    lastAimpHotkeyStatus_ = aimpStatus;
+    lastSystemHotkeyStatus_ = systemStatus;
 
-    if (outAimpOk) *outAimpOk = aimpOk;
-    if (outSystemOk) *outSystemOk = systemOk;
+    if (outAimpStatus) *outAimpStatus = aimpStatus;
+    if (outSystemStatus) *outSystemStatus = systemStatus;
 }
 
-void AudioSwitcherPlugin::ApplySafeVolume(
-    const std::wstring& targetDeviceId,
-    bool isHeadphones,
-    bool includeAimpVolume,
-    bool* outAppliedWin,
-    int* outWinVol,
-    bool* outAppliedAimp,
-    int* outAimpVol) {
-    bool appliedWin = false;
-    int winVol = 0;
-    bool appliedAimp = false;
-    int aimpVol = 0;
-
-    // 1. Set Windows device endpoint master volume BEFORE switching output
-    const bool winDeviceEnabled = isHeadphones ? config_.applyHeadphonesVolume : config_.applySpeakerVolume;
-    if (config_.applyToWindowsEndpoint && winDeviceEnabled) {
-        winVol = std::clamp(
-            isHeadphones ? config_.headphonesVolume : config_.speakerVolume, 0, 100);
-        if (AudioEngine::SetDeviceVolumePercent(targetDeviceId, winVol)) {
-            appliedWin = true;
+bool AudioSwitcherPlugin::GetAimpVolume(float& outVol) {
+    if (!core_) return false;
+    ComPtr<IAIMPServiceMessageDispatcher> dispatcher;
+    if (SUCCEEDED(core_->QueryInterface(IID_IAIMPServiceMessageDispatcher, dispatcher.PutVoid())) && dispatcher) {
+        float vol = 0.0f;
+        if (SUCCEEDED(dispatcher->Send(AIMP_MSG_PROPERTY_VOLUME, AIMP_MSG_PROPVALUE_GET, &vol))) {
+            outVol = vol;
+            return true;
         }
     }
+    return false;
+}
 
-    // 2. Set AIMP internal player volume (0.0f .. 1.0f) using AIMP's dedicated per-device sliders
-    if (includeAimpVolume && config_.applyToAimpVolume && core_) {
-        aimpVol = std::clamp(
-            isHeadphones ? config_.aimpHeadphonesVolume : config_.aimpSpeakerVolume, 0, 100);
-        ComPtr<IAIMPServiceMessageDispatcher> dispatcher;
-        if (SUCCEEDED(core_->QueryInterface(IID_IAIMPServiceMessageDispatcher, dispatcher.PutVoid())) && dispatcher) {
-            float volFloat = static_cast<float>(aimpVol) / 100.0f;
-            if (SUCCEEDED(dispatcher->Send(AIMP_MSG_PROPERTY_VOLUME, AIMP_MSG_PROPVALUE_SET, &volFloat))) {
-                appliedAimp = true;
-            }
-        }
+bool AudioSwitcherPlugin::SetAimpVolume(float volFloat) {
+    if (!core_) return false;
+    volFloat = std::clamp(volFloat, 0.0f, 1.0f);
+    ComPtr<IAIMPServiceMessageDispatcher> dispatcher;
+    if (SUCCEEDED(core_->QueryInterface(IID_IAIMPServiceMessageDispatcher, dispatcher.PutVoid())) && dispatcher) {
+        return SUCCEEDED(dispatcher->Send(AIMP_MSG_PROPERTY_VOLUME, AIMP_MSG_PROPVALUE_SET, &volFloat));
     }
-
-    if (outAppliedWin) *outAppliedWin = appliedWin;
-    if (outWinVol) *outWinVol = winVol;
-    if (outAppliedAimp) *outAppliedAimp = appliedAimp;
-    if (outAimpVol) *outAimpVol = aimpVol;
+    return false;
 }
 
 void AudioSwitcherPlugin::ToggleAimpOutput() {
+    ToggleAimpOutput(config_);
+}
+
+void AudioSwitcherPlugin::ToggleAimpOutput(const PluginConfig& cfg) {
     const ULONGLONG now = GetTickCount64();
-    if (g_lastAimpToggleTick != 0 && (now - g_lastAimpToggleTick) < kToggleDebounceMs) {
+    if (lastAimpToggleTick_ != 0 && (now - lastAimpToggleTick_) < kToggleDebounceMs) {
         return;
     }
-    g_lastAimpToggleTick = now;
-
-    if (config_.headphonesDeviceId.empty() || config_.speakerDeviceId.empty()) {
-        ShowNotification(L"Audio Switcher: Configure both devices in Preferences -> Plugins -> Audio Switcher.");
-        return;
-    }
-    if (AudioEngine::DeviceIdMatches(config_.headphonesDeviceId, config_.speakerDeviceId)) {
-        ShowNotification(L"Audio Switcher: Select two different devices in Preferences -> Plugins -> Audio Switcher.");
-        return;
-    }
-
-    const DWORD pid = GetCurrentProcessId();
-    std::wstring current = AudioEngine::GetProcessOutputDeviceId(pid);
-    if (current.empty()) {
-        current = AudioEngine::GetSystemDefaultDeviceId();
-    }
-
-    const bool currentlyHeadphones = AudioEngine::DeviceIdMatches(current, config_.headphonesDeviceId);
-    const bool targetIsHeadphones = !currentlyHeadphones;
-    const std::wstring& targetId = targetIsHeadphones ? config_.headphonesDeviceId : config_.speakerDeviceId;
-
-    if (!AudioEngine::IsDeviceActive(targetId)) {
-        std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
-        if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
-        ShowNotification(L"Audio Switcher: " + name + L" is not connected.");
-        return;
-    }
-
-    // Apply safe volume BEFORE routing audio to the target device
-    bool appliedWin = false;
-    int winVol = 0;
-    bool appliedAimp = false;
-    int aimpVol = 0;
-    ApplySafeVolume(targetId, targetIsHeadphones, true, &appliedWin, &winVol, &appliedAimp, &aimpVol);
-
-    if (AudioEngine::SetProcessOutputDevice(pid, targetId)) {
-        std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
-        if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
-
-        std::wstring msg = L"AIMP Output -> " + name + FormatVolumeSuffix(appliedWin, winVol, appliedAimp, aimpVol);
-        ShowNotification(msg);
-    } else {
-        ShowNotification(L"Audio Switcher: Failed to switch AIMP output (is the device connected?).");
-    }
+    lastAimpToggleTick_ = now;
+    DispatchSwitch(cfg, false);
 }
 
 void AudioSwitcherPlugin::ToggleSystemOutput() {
+    ToggleSystemOutput(config_);
+}
+
+void AudioSwitcherPlugin::ToggleSystemOutput(const PluginConfig& cfg) {
     const ULONGLONG now = GetTickCount64();
-    if (g_lastSystemToggleTick != 0 && (now - g_lastSystemToggleTick) < kToggleDebounceMs) {
+    if (lastSystemToggleTick_ != 0 && (now - lastSystemToggleTick_) < kToggleDebounceMs) {
         return;
     }
-    g_lastSystemToggleTick = now;
+    lastSystemToggleTick_ = now;
+    DispatchSwitch(cfg, true);
+}
 
-    if (config_.headphonesDeviceId.empty() || config_.speakerDeviceId.empty()) {
+void AudioSwitcherPlugin::DispatchSwitch(const PluginConfig& cfg, bool isSystem) {
+    if (finalized_.load(std::memory_order_acquire)) return;
+
+    if (cfg.headphonesDeviceId.empty() || cfg.speakerDeviceId.empty()) {
         ShowNotification(L"Audio Switcher: Configure both devices in Preferences -> Plugins -> Audio Switcher.");
         return;
     }
-    if (AudioEngine::DeviceIdMatches(config_.headphonesDeviceId, config_.speakerDeviceId)) {
+    if (AudioEngine::DeviceIdMatches(cfg.headphonesDeviceId, cfg.speakerDeviceId)) {
         ShowNotification(L"Audio Switcher: Select two different devices in Preferences -> Plugins -> Audio Switcher.");
         return;
     }
 
-    const std::wstring current = AudioEngine::GetSystemDefaultDeviceId();
-    const bool currentlyHeadphones = AudioEngine::DeviceIdMatches(current, config_.headphonesDeviceId);
-    const bool targetIsHeadphones = !currentlyHeadphones;
-    const std::wstring& targetId = targetIsHeadphones ? config_.headphonesDeviceId : config_.speakerDeviceId;
-
-    if (!AudioEngine::IsDeviceActive(targetId)) {
-        std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
-        if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
-        ShowNotification(L"Audio Switcher: " + name + L" is not connected.");
+    if (switchInFlight_.exchange(true, std::memory_order_acq_rel)) {
         return;
     }
 
-    // Apply safe volume BEFORE switching system default endpoint (Windows endpoint only; leave AIMP volume untouched)
-    bool appliedWin = false;
-    int winVol = 0;
-    bool appliedAimp = false;
-    int aimpVol = 0;
-    ApplySafeVolume(targetId, targetIsHeadphones, false, &appliedWin, &winVol, &appliedAimp, &aimpVol);
+    float prevAimpVol = 0.0f;
+    bool havePrevAimpVol = (!isSystem && cfg.applyToAimpVolume) ? GetAimpVolume(prevAimpVol) : false;
 
-    // Keep AIMP on its current playing output device:
-    // - If AIMP already has a per-app device set, leave it untouched.
-    // - If AIMP has no per-app override (it was following the old Windows default),
-    //   pin AIMP to the old system default device BEFORE switching the system default.
-    const DWORD pid = GetCurrentProcessId();
-    const std::wstring aimpCurrent = AudioEngine::GetProcessOutputDeviceId(pid);
-    bool newlyPinnedAimp = false;
-    if (aimpCurrent.empty() && !current.empty()) {
-        newlyPinnedAimp = AudioEngine::SetProcessOutputDevice(pid, current);
+    auto* job = new SwitchJob();
+    job->plugin = this;
+    job->notifyHwnd = hotkeyHwnd_;
+    job->cfg = cfg;
+    job->isSystem = isSystem;
+    job->havePrevAimpVol = havePrevAimpVol;
+    job->prevAimpVol = prevAimpVol;
+
+    if (hotkeyHwnd_) {
+        AddRef();
+        if (!QueueUserWorkItem(&AudioSwitcherPlugin::SwitchWorkerProc, job, WT_EXECUTEDEFAULT)) {
+            Release();
+            // Fallback to synchronous execution if thread pool queueing fails
+            RunSwitchOnWorker(*job);
+            delete job;
+            OnSwitchComplete();
+        }
+    } else {
+        // Fallback when message window is unavailable
+        RunSwitchOnWorker(*job);
+        delete job;
+        OnSwitchComplete();
+    }
+}
+
+DWORD WINAPI AudioSwitcherPlugin::SwitchWorkerProc(LPVOID param) {
+    auto* job = static_cast<SwitchJob*>(param);
+    AudioSwitcherPlugin* plugin = job->plugin;
+    HWND notifyHwnd = job->notifyHwnd;
+
+    plugin->RunSwitchOnWorker(*job);
+    delete job;
+
+    if (!plugin->finalized_.load(std::memory_order_acquire) && notifyHwnd && IsWindow(notifyHwnd)) {
+        if (!PostMessageW(notifyHwnd, kMsgSwitchComplete, 0, 0)) {
+            plugin->switchInFlight_.store(false, std::memory_order_release);
+        }
+    } else {
+        plugin->switchInFlight_.store(false, std::memory_order_release);
     }
 
-    if (AudioEngine::SetSystemDefaultDevice(targetId)) {
-        std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
-        if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
+    plugin->Release();
+    return 0;
+}
 
-        std::wstring msg = L"System Output -> " + name + FormatVolumeSuffix(appliedWin, winVol, appliedAimp, aimpVol);
+void AudioSwitcherPlugin::RunSwitchOnWorker(const SwitchJob& job) {
+    SwitchResult res;
+    res.isSystem = job.isSystem;
+    res.havePrevAimpVol = job.havePrevAimpVol;
+    res.prevAimpVol = job.prevAimpVol;
+
+    const PluginConfig& cfg = job.cfg;
+    const DWORD pid = GetCurrentProcessId();
+
+    if (!job.isSystem) {
+        // --- AIMP-Only Output Switch ---
+        std::wstring current = AudioEngine::GetProcessOutputDeviceId(pid);
+        if (current.empty() || !AudioEngine::IsDeviceActive(current)) {
+            current = AudioEngine::GetSystemDefaultDeviceId();
+        }
+
+        const bool currentlyHeadphones = AudioEngine::DeviceIdMatches(current, cfg.headphonesDeviceId);
+        const bool targetIsHeadphones = !currentlyHeadphones;
+        const std::wstring& targetId = targetIsHeadphones ? cfg.headphonesDeviceId : cfg.speakerDeviceId;
+
+        if (!AudioEngine::IsDeviceActive(targetId)) {
+            std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
+            if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
+            res.notificationText = L"Audio Switcher: " + name + L" is not connected.";
+        } else {
+            // 1. Set target Windows device master volume BEFORE routing audio to it
+            const bool winDeviceEnabled = targetIsHeadphones ? cfg.applyHeadphonesVolume : cfg.applySpeakerVolume;
+            if (cfg.applyToWindowsEndpoint && winDeviceEnabled) {
+                res.winVol = std::clamp(
+                    targetIsHeadphones ? cfg.headphonesVolume : cfg.speakerVolume, 0, 100);
+                res.appliedWin = AudioEngine::SetDeviceVolumePercent(targetId, res.winVol);
+            }
+
+            // 2. Ear-safe AIMP internal volume ordering:
+            //    - Lower BEFORE switching so the new device never blasts on arrival.
+            //    - Raise AFTER switching so the old device never spikes before rerouting.
+            if (cfg.applyToAimpVolume) {
+                res.targetAimpVol = std::clamp(
+                    targetIsHeadphones ? cfg.aimpHeadphonesVolume : cfg.aimpSpeakerVolume, 0, 100);
+                const float targetFloat = static_cast<float>(res.targetAimpVol) / 100.0f;
+                const bool shouldLowerBefore = !job.havePrevAimpVol || (targetFloat < job.prevAimpVol - 0.001f);
+
+                if (shouldLowerBefore) {
+                    if (job.notifyHwnd && IsWindow(job.notifyHwnd)) {
+                        res.loweredAimpVolBeforeSwitch =
+                            (SendMessageW(job.notifyHwnd, kMsgSetAimpVolume,
+                                static_cast<WPARAM>(res.targetAimpVol), 0) != 0);
+                    } else {
+                        res.wantAimpVolAfterSwitch = true;
+                    }
+                } else {
+                    res.wantAimpVolAfterSwitch = true;
+                }
+            }
+
+            if (AudioEngine::SetProcessOutputDevice(pid, targetId)) {
+                res.success = true;
+                res.targetName = AudioEngine::GetDeviceFriendlyName(targetId);
+                if (res.targetName.empty()) res.targetName = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
+            } else {
+                res.success = false;
+                res.notificationText = L"Audio Switcher: Failed to switch AIMP output (is the device connected?).";
+            }
+        }
+    } else {
+        // --- System Output Switch (Excluding AIMP) ---
+        const std::wstring current = AudioEngine::GetSystemDefaultDeviceId();
+        const bool currentlyHeadphones = AudioEngine::DeviceIdMatches(current, cfg.headphonesDeviceId);
+        const bool targetIsHeadphones = !currentlyHeadphones;
+        const std::wstring& targetId = targetIsHeadphones ? cfg.headphonesDeviceId : cfg.speakerDeviceId;
+
+        if (!AudioEngine::IsDeviceActive(targetId)) {
+            std::wstring name = AudioEngine::GetDeviceFriendlyName(targetId);
+            if (name.empty()) name = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
+            res.notificationText = L"Audio Switcher: " + name + L" is not connected.";
+        } else {
+            // Apply safe volume BEFORE switching system default endpoint (Windows endpoint only)
+            const bool winDeviceEnabled = targetIsHeadphones ? cfg.applyHeadphonesVolume : cfg.applySpeakerVolume;
+            if (cfg.applyToWindowsEndpoint && winDeviceEnabled) {
+                res.winVol = std::clamp(
+                    targetIsHeadphones ? cfg.headphonesVolume : cfg.speakerVolume, 0, 100);
+                res.appliedWin = AudioEngine::SetDeviceVolumePercent(targetId, res.winVol);
+            }
+
+            // Keep AIMP on its current playing output device:
+            // If AIMP has no active per-app override (it was following the old Windows default),
+            // pin AIMP to the old system default device BEFORE switching the system default.
+            const std::wstring aimpCurrent = AudioEngine::GetProcessOutputDeviceId(pid);
+            const bool aimpFollowingDefault = aimpCurrent.empty() || !AudioEngine::IsDeviceActive(aimpCurrent);
+            bool newlyPinnedAimp = false;
+            if (aimpFollowingDefault && !current.empty()) {
+                newlyPinnedAimp = AudioEngine::SetProcessOutputDevice(pid, current);
+            }
+
+            if (AudioEngine::SetSystemDefaultDevice(targetId)) {
+                res.success = true;
+                res.targetName = AudioEngine::GetDeviceFriendlyName(targetId);
+                if (res.targetName.empty()) res.targetName = targetIsHeadphones ? L"Headphones" : L"Bluetooth Speaker";
+            } else {
+                if (newlyPinnedAimp) {
+                    AudioEngine::SetProcessOutputDevice(pid, aimpCurrent.empty() ? L"" : aimpCurrent);
+                }
+                res.success = false;
+                res.notificationText = L"Audio Switcher: Failed to switch System output (is the device connected?).";
+            }
+        }
+    }
+
+    {
+        SrwExclusiveLock lock(resultLock_);
+        pendingResult_ = std::move(res);
+    }
+}
+
+void AudioSwitcherPlugin::OnSwitchComplete() {
+    std::optional<SwitchResult> res;
+    {
+        SrwExclusiveLock lock(resultLock_);
+        res = std::move(pendingResult_);
+        pendingResult_.reset();
+    }
+    switchInFlight_.store(false, std::memory_order_release);
+
+    if (!res || finalized_.load(std::memory_order_acquire)) {
+        return;
+    }
+
+    if (res->success) {
+        bool appliedAimp = res->loweredAimpVolBeforeSwitch;
+        if (!res->isSystem && res->wantAimpVolAfterSwitch) {
+            if (SetAimpVolume(static_cast<float>(res->targetAimpVol) / 100.0f)) {
+                appliedAimp = true;
+            }
+        }
+
+        const std::wstring prefix = res->isSystem ? L"System Output -> " : L"AIMP Output -> ";
+        const std::wstring msg = prefix + res->targetName +
+            FormatVolumeSuffix(res->appliedWin, res->winVol, appliedAimp, res->targetAimpVol);
         ShowNotification(msg);
     } else {
-        if (newlyPinnedAimp) {
-            AudioEngine::SetProcessOutputDevice(pid, L"");
+        // Roll back AIMP internal volume if we lowered it before a failed switch
+        if (!res->isSystem && res->loweredAimpVolBeforeSwitch && res->havePrevAimpVol) {
+            SetAimpVolume(res->prevAimpVol);
         }
-        ShowNotification(L"Audio Switcher: Failed to switch System output (is the device connected?).");
+        if (!res->notificationText.empty()) {
+            ShowNotification(res->notificationText);
+        }
     }
 }
 
@@ -531,7 +689,7 @@ void AudioSwitcherPlugin::ShowNotification(const std::wstring& message) {
     }
 }
 
-extern "C" HRESULT __declspec(dllexport) WINAPI AIMPPluginGetHeader(IAIMPPlugin** Header) {
+extern "C" HRESULT WINAPI AIMPPluginGetHeader(IAIMPPlugin** Header) {
     if (!Header) return E_POINTER;
     *Header = new AudioSwitcherPlugin();
     return S_OK;

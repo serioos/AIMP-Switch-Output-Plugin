@@ -5,6 +5,12 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CXX_EXTENSIONS OFF)
 
+# Link MSVC runtime statically (/MT in Release, /MTd in Debug) so the plugin DLL
+# has zero external Visual C++ Redistributable dependencies on Windows.
+if(MSVC)
+    set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
+endif()
+
 # Path to AIMP SDK C++ headers (Sources/Cpp from the official AIMP SDK archive)
 set(AIMP_SDK_DIR "${CMAKE_SOURCE_DIR}/sdk" CACHE PATH "Path to AIMP SDK C++ headers (apiPlugin.h, apiCore.h, etc.)")
 
@@ -43,7 +49,6 @@ target_compile_definitions(aimp_audio_switcher PRIVATE
 
 target_link_libraries(aimp_audio_switcher PRIVATE
     ole32
-    oleaut32
     uuid
     comctl32
     uxtheme

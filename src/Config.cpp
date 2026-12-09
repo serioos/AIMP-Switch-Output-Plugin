@@ -95,4 +95,6 @@ void PluginConfig::Save(IAIMPCore* core) const {
     WriteInt(core, cfg.Get(), kKeyApplyAimpVol, applyToAimpVolume ? 1 : 0);
     WriteInt(core, cfg.Get(), kKeyAimpGlobalHotkey, static_cast<int>(aimpGlobalHotkey));
     WriteInt(core, cfg.Get(), kKeySystemGlobalHotkey, static_cast<int>(systemGlobalHotkey));
+
+    cfg->FlushCache();
 }

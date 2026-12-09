@@ -8,6 +8,7 @@
 #include "apiOptions.h"
 #include "AimpHelpers.h"
 #include "AudioEngine.h"
+#include "Config.h"
 
 class AudioSwitcherPlugin;
 
@@ -45,6 +46,8 @@ public:
     // Theme/font/focus accessors for custom child hotkey boxes
     HFONT GetUiFont() const { return font_; }
     HBRUSH GetInputBgBrush() const { return inputBgBrush_; }
+    HPEN GetFocusBorderPen() const { return focusBorderPen_; }
+    HPEN GetNormalBorderPen() const { return normalBorderPen_; }
     COLORREF GetInputBgColor() const { return inputBgColor_; }
     COLORREF GetTextColor() const { return textColor_; }
     COLORREF GetMutedTextColor() const { return mutedTextColor_; }
@@ -62,18 +65,27 @@ private:
     bool IsHotkeyBoxFocused() const;
     std::wstring ReadComboDeviceId(HWND combo) const;
     void SelectComboDeviceId(HWND combo, const std::wstring& targetId);
+    PluginConfig BuildConfigFromControls() const;
 
     void PopulateDevices(
         const std::wstring& preserveHeadphonesId = L"",
-        const std::wstring& preserveSpeakerId = L"");
+        const std::wstring& preserveSpeakerId = L"",
+        bool useExplicitPreserve = false);
     void LoadFromConfig();
     void ResetToDefaults();
     void SaveToConfig();
     void NotifyModified();
     void UpdateVolumeLabels();
-    void UpdateHotkeyStatus(bool aimpOk, bool systemOk, WORD aimpHotkey, WORD systemHotkey);
+    bool UpdateSingleSliderLabel(HWND slider);
+    void UpdateHotkeyStatus(
+        HotkeyRegStatus aimpStatus,
+        HotkeyRegStatus systemStatus,
+        WORD aimpHotkey,
+        WORD systemHotkey);
+    void UpdateHotkeyStatusPreview();
+    int ComputeContentHeight() const;
     void LayoutControls(int clientWidth, int clientHeight);
-    bool UpdateScrollBar(int clientHeight);
+    void UpdateScrollBar(int clientHeight);
     void ClearChildHandles();
 
     std::atomic<LONG> refCount_{ 1 };
@@ -86,6 +98,9 @@ private:
     HFONT boldFont_ = nullptr;
     HBRUSH bgBrush_ = nullptr;
     HBRUSH inputBgBrush_ = nullptr;
+    HPEN dividerPen_ = nullptr;
+    HPEN focusBorderPen_ = nullptr;
+    HPEN normalBorderPen_ = nullptr;
 
     UINT dpi_ = 96;
     bool isDark_ = false;
@@ -96,6 +111,8 @@ private:
     COLORREF dividerColor_ = RGB(215, 215, 215);
 
     bool loading_ = false;
+    bool inLayout_ = false;
+    bool modified_ = false;
 
     // Vertical scroll state (activates automatically if dialog height < content height)
     int scrollY_ = 0;

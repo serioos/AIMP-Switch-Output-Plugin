@@ -80,6 +80,10 @@ bool IsModifierVk(UINT vk) {
     }
 }
 
+bool IsAltVk(UINT vk) {
+    return vk == VK_MENU || vk == VK_LMENU || vk == VK_RMENU;
+}
+
 bool IsIgnoredVk(UINT vk) {
     return vk == 0 || vk == VK_PACKET || vk == VK_PROCESSKEY || vk == 0xFF;
 }
@@ -205,6 +209,7 @@ struct HotkeyBoxState {
 // BEFORE AIMP's Delphi VCL message loop can swallow or redirect them.
 HHOOK g_keyboardHook = nullptr;
 HWND g_activeHotkeyBox = nullptr;
+bool g_swallowedAltDown = false;
 
 void CaptureHotkey(HWND hwnd, HotkeyBoxState* state, UINT vk, LPARAM lParam) {
     if (!state || IsIgnoredVk(vk)) return;
@@ -233,6 +238,7 @@ void UninstallKeyboardHook() {
         g_keyboardHook = nullptr;
     }
     g_activeHotkeyBox = nullptr;
+    g_swallowedAltDown = false;
 }
 
 LRESULT CALLBACK HotkeyKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam) {
@@ -248,7 +254,7 @@ LRESULT CALLBACK HotkeyKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam)
             // Allow bare Tab / Shift+Tab to move focus normally
             if (vk == VK_TAB && !IsAsyncKeyDown(VK_CONTROL) &&
                 !IsAsyncKeyDown(VK_MENU) && !IsWinKeyDown()) {
-                return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
+                return CallNextHookEx(nullptr, nCode, wParam, lParam);
             }
 
             if (isKeyUp) {
@@ -258,9 +264,14 @@ LRESULT CALLBACK HotkeyKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam)
                     return 1;
                 }
                 InvalidateRect(g_activeHotkeyBox, nullptr, TRUE);
-                // Let modifier key-ups pass through so OS/app modifier state never gets stuck
+                // Swallow paired Alt key-up so AIMP's menu bar does not activate on unpaired WM_SYSKEYUP
+                if (IsAltVk(vk) && g_swallowedAltDown) {
+                    g_swallowedAltDown = false;
+                    return 1;
+                }
+                // Let other modifier key-ups pass through so OS/app modifier state never gets stuck
                 if (IsModifierVk(vk)) {
-                    return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
+                    return CallNextHookEx(nullptr, nCode, wParam, lParam);
                 }
                 return 1;
             }
@@ -277,6 +288,9 @@ LRESULT CALLBACK HotkeyKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam)
 
             // Pure modifier key: repaint live modifier preview ("Ctrl + Alt + ...")
             if (IsModifierVk(vk)) {
+                if (IsAltVk(vk)) {
+                    g_swallowedAltDown = true;
+                }
                 if (!isRepeat) {
                     InvalidateRect(g_activeHotkeyBox, nullptr, TRUE);
                 }
@@ -290,7 +304,7 @@ LRESULT CALLBACK HotkeyKeyboardHookProc(int nCode, WPARAM wParam, LPARAM lParam)
             return 1;
         }
     }
-    return CallNextHookEx(g_keyboardHook, nCode, wParam, lParam);
+    return CallNextHookEx(nullptr, nCode, wParam, lParam);
 }
 
 void InstallKeyboardHook(HWND hwnd) {
@@ -437,19 +451,25 @@ LRESULT CALLBACK HotkeyBoxWndProc(HWND hwnd, UINT msg, WPARAM wParam, LPARAM lPa
             COLORREF textColor = owner ? owner->GetTextColor() : GetSysColor(COLOR_WINDOWTEXT);
             COLORREF mutedColor = owner ? owner->GetMutedTextColor() : GetSysColor(COLOR_GRAYTEXT);
             const bool isFocused = (state && state->focused);
-            COLORREF borderColor = isFocused
-                ? RGB(0, 120, 215)
-                : (owner ? owner->GetDividerColor() : GetSysColor(COLOR_WINDOWFRAME));
 
             FillRect(hdc, &rc, bgBrush ? bgBrush : GetSysColorBrush(COLOR_WINDOW));
 
-            HPEN borderPen = CreatePen(PS_SOLID, isFocused ? 2 : 1, borderColor);
-            HGDIOBJ oldPen = SelectObject(hdc, borderPen);
+            HPEN cachedPen = owner
+                ? (isFocused ? owner->GetFocusBorderPen() : owner->GetNormalBorderPen())
+                : nullptr;
+            HPEN tempPen = nullptr;
+            if (!cachedPen) {
+                COLORREF borderColor = isFocused ? RGB(0, 120, 215) : GetSysColor(COLOR_WINDOWFRAME);
+                tempPen = CreatePen(PS_SOLID, isFocused ? 2 : 1, borderColor);
+                cachedPen = tempPen;
+            }
+
+            HGDIOBJ oldPen = SelectObject(hdc, cachedPen);
             HGDIOBJ oldBrush = SelectObject(hdc, GetStockObject(NULL_BRUSH));
             Rectangle(hdc, rc.left, rc.top, rc.right, rc.bottom);
             SelectObject(hdc, oldBrush);
             SelectObject(hdc, oldPen);
-            DeleteObject(borderPen);
+            if (tempPen) DeleteObject(tempPen);
 
             std::wstring displayText;
             bool useMuted = false;
@@ -577,6 +597,16 @@ void ToggleCheckbox(HWND chk) {
     SendMessageW(chk, BM_SETCHECK, (state == BST_CHECKED) ? BST_UNCHECKED : BST_CHECKED, 0);
 }
 
+void DeferMove(HDWP& hdwp, HWND ctrl, int x, int y, int w, int h) {
+    if (!ctrl) return;
+    if (hdwp) {
+        hdwp = DeferWindowPos(hdwp, ctrl, nullptr, x, y, w, h,
+            SWP_NOZORDER | SWP_NOACTIVATE);
+    } else {
+        MoveWindow(ctrl, x, y, w, h, TRUE);
+    }
+}
+
 } // namespace
 
 OptionsFrame::OptionsFrame(IAIMPCore* core, AudioSwitcherPlugin* plugin)
@@ -665,6 +695,20 @@ BOOL WINAPI OptionsFrame::SelectFirstControl() {
 BOOL WINAPI OptionsFrame::SelectNextControl(BOOL FindForward, BOOL /*CheckTabStop*/) {
     if (!hwnd_) return FALSE;
     HWND cur = GetFocus();
+    // Normalize if focus is inside a child sub-control (e.g. combobox edit)
+    while (cur && GetParent(cur) != hwnd_) {
+        cur = GetParent(cur);
+    }
+    if (!cur) {
+        return FindForward ? SelectFirstControl() : SelectLastControl();
+    }
+
+    HWND boundary = GetNextDlgTabItem(hwnd_, nullptr, FindForward ? TRUE : FALSE);
+    if (cur == boundary) {
+        // Return FALSE at the boundary so AIMP moves focus back to its Preferences dialog
+        return FALSE;
+    }
+
     HWND next = GetNextDlgTabItem(hwnd_, cur, FindForward ? FALSE : TRUE);
     if (next && next != cur) {
         SetFocus(next);
@@ -730,8 +774,15 @@ void OptionsFrame::DetectTheme(HWND parentWnd) {
 
     if (bgBrush_) DeleteObject(bgBrush_);
     if (inputBgBrush_) DeleteObject(inputBgBrush_);
+    if (dividerPen_) DeleteObject(dividerPen_);
+    if (focusBorderPen_) DeleteObject(focusBorderPen_);
+    if (normalBorderPen_) DeleteObject(normalBorderPen_);
+
     bgBrush_ = CreateSolidBrush(bgColor_);
     inputBgBrush_ = CreateSolidBrush(inputBgColor_);
+    dividerPen_ = CreatePen(PS_SOLID, 1, dividerColor_);
+    focusBorderPen_ = CreatePen(PS_SOLID, 2, RGB(0, 120, 215));
+    normalBorderPen_ = CreatePen(PS_SOLID, 1, dividerColor_);
 }
 
 void OptionsFrame::ApplyThemeToControl(HWND ctrl, bool isCombo) {
@@ -744,14 +795,6 @@ void OptionsFrame::ApplyThemeToControl(HWND ctrl, bool isCombo) {
 }
 
 HWND OptionsFrame::CreateHotkeyBox(int id, HINSTANCE hInst) {
-    WNDCLASSEXW hkwc{};
-    hkwc.cbSize = sizeof(hkwc);
-    hkwc.lpfnWndProc = &HotkeyBoxWndProc;
-    hkwc.hInstance = hInst;
-    hkwc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
-    hkwc.lpszClassName = kHotkeyBoxClassName;
-    RegisterClassExW(&hkwc);
-
     return CreateWindowExW(
         0, kHotkeyBoxClassName, L"",
         WS_CHILD | WS_VISIBLE | WS_TABSTOP,
@@ -760,6 +803,10 @@ HWND OptionsFrame::CreateHotkeyBox(int id, HINSTANCE hInst) {
 }
 
 HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
+    if (hwnd_) {
+        DestroyFrame();
+    }
+
     INITCOMMONCONTROLSEX icc{};
     icc.dwSize = sizeof(icc);
     icc.dwICC = ICC_BAR_CLASSES | ICC_STANDARD_CLASSES;
@@ -768,6 +815,7 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
     dpi_ = QueryWindowDpi(ParentWnd);
     DetectTheme(ParentWnd);
     scrollY_ = 0;
+    modified_ = false;
 
     HINSTANCE hInst = GetPluginInstance();
     WNDCLASSEXW wc{};
@@ -779,6 +827,14 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
     wc.lpszClassName = kOptionsClassName;
     RegisterClassExW(&wc);
 
+    WNDCLASSEXW hkwc{};
+    hkwc.cbSize = sizeof(hkwc);
+    hkwc.lpfnWndProc = &HotkeyBoxWndProc;
+    hkwc.hInstance = hInst;
+    hkwc.hCursor = LoadCursorW(nullptr, IDC_IBEAM);
+    hkwc.lpszClassName = kHotkeyBoxClassName;
+    RegisterClassExW(&hkwc);
+
     RECT parentRect{};
     GetClientRect(ParentWnd, &parentRect);
     int width = (parentRect.right - parentRect.left) > 0 ? (parentRect.right - parentRect.left) : Scale(500);
@@ -786,7 +842,7 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
 
     hwnd_ = CreateWindowExW(
         WS_EX_CONTROLPARENT, kOptionsClassName, L"",
-        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_VSCROLL,
+        WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS | WS_CLIPCHILDREN | WS_VSCROLL,
         0, 0, width, height,
         ParentWnd, nullptr, hInst, this);
 
@@ -919,18 +975,22 @@ HWND WINAPI OptionsFrame::CreateFrame(HWND ParentWnd) {
         ID_LBL_TIP);
 
     LayoutControls(width, height);
-    PopulateDevices();
-    LoadFromConfig();
-
     return hwnd_;
 }
 
-bool OptionsFrame::UpdateScrollBar(int clientHeight) {
-    if (!hwnd_) return false;
-    int maxScroll = std::max(0, contentHeight_ - clientHeight);
-    int clamped = std::clamp(scrollY_, 0, maxScroll);
-    bool changed = (clamped != scrollY_);
-    scrollY_ = clamped;
+int OptionsFrame::ComputeContentHeight() const {
+    return Scale(8)
+        + Scale(20) + Scale(26) + Scale(30)
+        + Scale(20) + Scale(20) + Scale(24) + Scale(27) + Scale(20) + Scale(24) + Scale(28)
+        + Scale(20) + Scale(26) + Scale(25) + Scale(28)
+        + Scale(30) + Scale(38)
+        + Scale(8);
+}
+
+void OptionsFrame::UpdateScrollBar(int clientHeight) {
+    if (!hwnd_) return;
+    const int maxScroll = std::max(0, contentHeight_ - clientHeight);
+    scrollY_ = std::clamp(scrollY_, 0, maxScroll);
 
     SCROLLINFO si{};
     si.cbSize = sizeof(si);
@@ -941,32 +1001,42 @@ bool OptionsFrame::UpdateScrollBar(int clientHeight) {
     si.nPos = scrollY_;
     SetScrollInfo(hwnd_, SB_VERT, &si, TRUE);
     ShowScrollBar(hwnd_, SB_VERT, maxScroll > 0 ? TRUE : FALSE);
-    return changed;
 }
 
 void OptionsFrame::LayoutControls(int clientWidth, int clientHeight) {
-    if (!hwnd_) return;
+    if (!hwnd_ || inLayout_) return;
+    inLayout_ = true;
+
+    contentHeight_ = ComputeContentHeight();
+    UpdateScrollBar(clientHeight);
+
+    // Re-read client rect after ShowScrollBar in case scrollbar visibility changed clientWidth
+    RECT rc{};
+    if (GetClientRect(hwnd_, &rc)) {
+        clientWidth = rc.right - rc.left;
+        clientHeight = rc.bottom - rc.top;
+    }
 
     const int padX = Scale(14);
-    const int contentW = (clientWidth > Scale(320)) ? (clientWidth - padX * 2) : Scale(440);
+    const int contentW = std::max(Scale(280), clientWidth - padX * 2);
     const int labelColW = Scale(168);
     const int clearBtnW = Scale(58);
     const int gap = Scale(8);
 
-    // Position all controls using current scrollY_
     int y = Scale(8) - scrollY_;
-    const int yOrigin = y;
+
+    HDWP hdwp = BeginDeferWindowPos(36);
 
     // Section 1: Output Devices
     secDevicesY_ = y;
     y += Scale(20);
 
-    MoveWindow(lblHeadphones_, padX, y + Scale(3), labelColW, Scale(18), TRUE);
-    MoveWindow(comboHeadphones_, padX + labelColW + gap, y, contentW - labelColW - gap, Scale(220), TRUE);
+    DeferMove(hdwp, lblHeadphones_, padX, y + Scale(3), labelColW, Scale(18));
+    DeferMove(hdwp, comboHeadphones_, padX + labelColW + gap, y, contentW - labelColW - gap, Scale(220));
     y += Scale(26);
 
-    MoveWindow(lblSpeaker_, padX, y + Scale(3), labelColW, Scale(18), TRUE);
-    MoveWindow(comboSpeaker_, padX + labelColW + gap, y, contentW - labelColW - gap, Scale(220), TRUE);
+    DeferMove(hdwp, lblSpeaker_, padX, y + Scale(3), labelColW, Scale(18));
+    DeferMove(hdwp, comboSpeaker_, padX + labelColW + gap, y, contentW - labelColW - gap, Scale(220));
     y += Scale(30);
 
     // Section 2: Safe Volume Protection
@@ -977,40 +1047,40 @@ void OptionsFrame::LayoutControls(int clientWidth, int clientHeight) {
     const int indentX = padX + Scale(14);
     const int volPctW = Scale(36);
     const int volSliderX = padX + labelColW + gap;
-    const int volSliderW = contentW - labelColW - gap - volPctW - gap;
+    const int volSliderW = std::max(Scale(60), contentW - labelColW - gap - volPctW - gap);
 
-    MoveWindow(chkWinVol_, padX, y + Scale(1), chkW, chkW, TRUE);
-    MoveWindow(lblChkWinVol_, padX + chkW + Scale(6), y + Scale(1), contentW - chkW - Scale(6), Scale(18), TRUE);
+    DeferMove(hdwp, chkWinVol_, padX, y + Scale(1), chkW, chkW);
+    DeferMove(hdwp, lblChkWinVol_, padX + chkW + Scale(6), y + Scale(1), contentW - chkW - Scale(6), Scale(18));
     y += Scale(20);
 
-    MoveWindow(chkHeadphonesVol_, indentX, y + Scale(3), chkW, chkW, TRUE);
-    MoveWindow(lblChkHeadphonesVol_, indentX + chkW + Scale(6), y + Scale(3),
-        (padX + labelColW) - (indentX + chkW + Scale(6)), Scale(18), TRUE);
-    MoveWindow(sliderHeadphonesVol_, volSliderX, y, volSliderW, Scale(22), TRUE);
-    MoveWindow(lblHeadphonesVol_, padX + contentW - volPctW, y + Scale(3), volPctW, Scale(18), TRUE);
+    DeferMove(hdwp, chkHeadphonesVol_, indentX, y + Scale(3), chkW, chkW);
+    DeferMove(hdwp, lblChkHeadphonesVol_, indentX + chkW + Scale(6), y + Scale(3),
+        (padX + labelColW) - (indentX + chkW + Scale(6)), Scale(18));
+    DeferMove(hdwp, sliderHeadphonesVol_, volSliderX, y, volSliderW, Scale(22));
+    DeferMove(hdwp, lblHeadphonesVol_, padX + contentW - volPctW, y + Scale(3), volPctW, Scale(18));
     y += Scale(24);
 
-    MoveWindow(chkSpeakerVol_, indentX, y + Scale(3), chkW, chkW, TRUE);
-    MoveWindow(lblChkSpeakerVol_, indentX + chkW + Scale(6), y + Scale(3),
-        (padX + labelColW) - (indentX + chkW + Scale(6)), Scale(18), TRUE);
-    MoveWindow(sliderSpeakerVol_, volSliderX, y, volSliderW, Scale(22), TRUE);
-    MoveWindow(lblSpeakerVol_, padX + contentW - volPctW, y + Scale(3), volPctW, Scale(18), TRUE);
+    DeferMove(hdwp, chkSpeakerVol_, indentX, y + Scale(3), chkW, chkW);
+    DeferMove(hdwp, lblChkSpeakerVol_, indentX + chkW + Scale(6), y + Scale(3),
+        (padX + labelColW) - (indentX + chkW + Scale(6)), Scale(18));
+    DeferMove(hdwp, sliderSpeakerVol_, volSliderX, y, volSliderW, Scale(22));
+    DeferMove(hdwp, lblSpeakerVol_, padX + contentW - volPctW, y + Scale(3), volPctW, Scale(18));
     y += Scale(27);
 
-    MoveWindow(chkAimpVol_, padX, y + Scale(1), chkW, chkW, TRUE);
-    MoveWindow(lblChkAimpVol_, padX + chkW + Scale(6), y + Scale(1), contentW - chkW - Scale(6), Scale(18), TRUE);
+    DeferMove(hdwp, chkAimpVol_, padX, y + Scale(1), chkW, chkW);
+    DeferMove(hdwp, lblChkAimpVol_, padX + chkW + Scale(6), y + Scale(1), contentW - chkW - Scale(6), Scale(18));
     y += Scale(20);
 
-    MoveWindow(lblAimpHeadphonesVolText_, indentX + chkW + Scale(6), y + Scale(3),
-        (padX + labelColW) - (indentX + chkW + Scale(6)), Scale(18), TRUE);
-    MoveWindow(sliderAimpHeadphonesVol_, volSliderX, y, volSliderW, Scale(22), TRUE);
-    MoveWindow(lblAimpHeadphonesVol_, padX + contentW - volPctW, y + Scale(3), volPctW, Scale(18), TRUE);
+    DeferMove(hdwp, lblAimpHeadphonesVolText_, indentX + chkW + Scale(6), y + Scale(3),
+        (padX + labelColW) - (indentX + chkW + Scale(6)), Scale(18));
+    DeferMove(hdwp, sliderAimpHeadphonesVol_, volSliderX, y, volSliderW, Scale(22));
+    DeferMove(hdwp, lblAimpHeadphonesVol_, padX + contentW - volPctW, y + Scale(3), volPctW, Scale(18));
     y += Scale(24);
 
-    MoveWindow(lblAimpSpeakerVolText_, indentX + chkW + Scale(6), y + Scale(3),
-        (padX + labelColW) - (indentX + chkW + Scale(6)), Scale(18), TRUE);
-    MoveWindow(sliderAimpSpeakerVol_, volSliderX, y, volSliderW, Scale(22), TRUE);
-    MoveWindow(lblAimpSpeakerVol_, padX + contentW - volPctW, y + Scale(3), volPctW, Scale(18), TRUE);
+    DeferMove(hdwp, lblAimpSpeakerVolText_, indentX + chkW + Scale(6), y + Scale(3),
+        (padX + labelColW) - (indentX + chkW + Scale(6)), Scale(18));
+    DeferMove(hdwp, sliderAimpSpeakerVol_, volSliderX, y, volSliderW, Scale(22));
+    DeferMove(hdwp, lblAimpSpeakerVol_, padX + contentW - volPctW, y + Scale(3), volPctW, Scale(18));
     y += Scale(28);
 
     // Section 3: Global Hotkeys
@@ -1018,19 +1088,19 @@ void OptionsFrame::LayoutControls(int clientWidth, int clientHeight) {
     y += Scale(20);
 
     const int hkX = padX + labelColW + gap;
-    const int hkW = contentW - labelColW - gap - clearBtnW - gap;
+    const int hkW = std::max(Scale(60), contentW - labelColW - gap - clearBtnW - gap);
 
-    MoveWindow(lblHkAimp_, padX, y + Scale(3), labelColW, Scale(18), TRUE);
-    MoveWindow(hkAimp_, hkX, y, hkW, Scale(22), TRUE);
-    MoveWindow(btnClearHkAimp_, padX + contentW - clearBtnW, y, clearBtnW, Scale(22), TRUE);
+    DeferMove(hdwp, lblHkAimp_, padX, y + Scale(3), labelColW, Scale(18));
+    DeferMove(hdwp, hkAimp_, hkX, y, hkW, Scale(22));
+    DeferMove(hdwp, btnClearHkAimp_, padX + contentW - clearBtnW, y, clearBtnW, Scale(22));
     y += Scale(26);
 
-    MoveWindow(lblHkSystem_, padX, y + Scale(3), labelColW, Scale(18), TRUE);
-    MoveWindow(hkSystem_, hkX, y, hkW, Scale(22), TRUE);
-    MoveWindow(btnClearHkSystem_, padX + contentW - clearBtnW, y, clearBtnW, Scale(22), TRUE);
+    DeferMove(hdwp, lblHkSystem_, padX, y + Scale(3), labelColW, Scale(18));
+    DeferMove(hdwp, hkSystem_, hkX, y, hkW, Scale(22));
+    DeferMove(hdwp, btnClearHkSystem_, padX + contentW - clearBtnW, y, clearBtnW, Scale(22));
     y += Scale(25);
 
-    MoveWindow(lblHkStatus_, padX, y, contentW, Scale(26), TRUE);
+    DeferMove(hdwp, lblHkStatus_, padX, y, contentW, Scale(26));
     y += Scale(28);
 
     // Action buttons
@@ -1039,21 +1109,18 @@ void OptionsFrame::LayoutControls(int clientWidth, int clientHeight) {
     const int btnW2 = Scale(122);
     const int btnW3 = Scale(132);
 
-    MoveWindow(btnRefresh_, padX, y, btnW1, btnH, TRUE);
-    MoveWindow(btnTestAimp_, padX + btnW1 + gap, y, btnW2, btnH, TRUE);
-    MoveWindow(btnTestSystem_, padX + btnW1 + gap + btnW2 + gap, y, btnW3, btnH, TRUE);
+    DeferMove(hdwp, btnRefresh_, padX, y, btnW1, btnH);
+    DeferMove(hdwp, btnTestAimp_, padX + btnW1 + gap, y, btnW2, btnH);
+    DeferMove(hdwp, btnTestSystem_, padX + btnW1 + gap + btnW2 + gap, y, btnW3, btnH);
     y += Scale(30);
 
-    MoveWindow(lblTip_, padX, y, contentW, Scale(34), TRUE);
-    y += Scale(38);
+    DeferMove(hdwp, lblTip_, padX, y, contentW, Scale(34));
 
-    contentHeight_ = (y - yOrigin) + Scale(8);
-    if (UpdateScrollBar(clientHeight)) {
-        // Re-layout once with the clamped scrollY_
-        LayoutControls(clientWidth, clientHeight);
-        return;
+    if (hdwp) {
+        EndDeferWindowPos(hdwp);
     }
 
+    inLayout_ = false;
     InvalidateRect(hwnd_, nullptr, TRUE);
 }
 
@@ -1115,6 +1182,9 @@ void WINAPI OptionsFrame::DestroyFrame() {
     if (boldFont_) { DeleteObject(boldFont_); boldFont_ = nullptr; }
     if (bgBrush_) { DeleteObject(bgBrush_); bgBrush_ = nullptr; }
     if (inputBgBrush_) { DeleteObject(inputBgBrush_); inputBgBrush_ = nullptr; }
+    if (dividerPen_) { DeleteObject(dividerPen_); dividerPen_ = nullptr; }
+    if (focusBorderPen_) { DeleteObject(focusBorderPen_); focusBorderPen_ = nullptr; }
+    if (normalBorderPen_) { DeleteObject(normalBorderPen_); normalBorderPen_ = nullptr; }
 }
 
 void WINAPI OptionsFrame::Notification(int ID) {
@@ -1229,7 +1299,12 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             SetBkMode(hdc, TRANSPARENT);
             SetTextColor(hdc, textColor_);
             HGDIOBJ oldFont = SelectObject(hdc, boldFont_ ? boldFont_ : font_);
-            HPEN pen = CreatePen(PS_SOLID, 1, dividerColor_);
+            HPEN pen = dividerPen_;
+            HPEN tempPen = nullptr;
+            if (!pen) {
+                tempPen = CreatePen(PS_SOLID, 1, dividerColor_);
+                pen = tempPen;
+            }
             HGDIOBJ oldPen = SelectObject(hdc, pen);
 
             auto drawSection = [&](const wchar_t* title, int yTop) {
@@ -1250,7 +1325,7 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             drawSection(L"Global Hotkeys (Works Anywhere)", secHotkeysY_);
 
             SelectObject(hdc, oldPen);
-            DeleteObject(pen);
+            if (tempPen) DeleteObject(tempPen);
             SelectObject(hdc, oldFont);
 
             EndPaint(hwnd, &ps);
@@ -1290,11 +1365,13 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
 
             if (ctrlId == ID_BTN_CLEAR_HK_AIMP && code == BN_CLICKED) {
                 SendMessageW(hkAimp_, HKM_SETHOTKEY, 0, 0);
+                UpdateHotkeyStatusPreview();
                 NotifyModified();
                 return 0;
             }
             if (ctrlId == ID_BTN_CLEAR_HK_SYSTEM && code == BN_CLICKED) {
                 SendMessageW(hkSystem_, HKM_SETHOTKEY, 0, 0);
+                UpdateHotkeyStatusPreview();
                 NotifyModified();
                 return 0;
             }
@@ -1303,20 +1380,24 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 std::wstring selHeadphones = ReadComboDeviceId(comboHeadphones_);
                 std::wstring selSpeaker = ReadComboDeviceId(comboSpeaker_);
                 loading_ = true;
-                PopulateDevices(selHeadphones, selSpeaker);
+                PopulateDevices(selHeadphones, selSpeaker, true);
                 SelectComboDeviceId(comboHeadphones_, selHeadphones);
                 SelectComboDeviceId(comboSpeaker_, selSpeaker);
                 loading_ = false;
                 return 0;
             }
             if (ctrlId == ID_BTN_TEST_AIMP && code == BN_CLICKED) {
-                SaveToConfig();
-                if (plugin_) plugin_->ToggleAimpOutput();
+                if (plugin_) {
+                    PluginConfig previewCfg = BuildConfigFromControls();
+                    plugin_->ToggleAimpOutput(previewCfg);
+                }
                 return 0;
             }
             if (ctrlId == ID_BTN_TEST_SYSTEM && code == BN_CLICKED) {
-                SaveToConfig();
-                if (plugin_) plugin_->ToggleSystemOutput();
+                if (plugin_) {
+                    PluginConfig previewCfg = BuildConfigFromControls();
+                    plugin_->ToggleSystemOutput(previewCfg);
+                }
                 return 0;
             }
 
@@ -1324,6 +1405,7 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
                 if ((ctrlId == ID_COMBO_HEADPHONES || ctrlId == ID_COMBO_SPEAKER) && code == CBN_SELCHANGE) {
                     NotifyModified();
                 } else if ((ctrlId == ID_HK_AIMP || ctrlId == ID_HK_SYSTEM) && code == EN_CHANGE) {
+                    UpdateHotkeyStatusPreview();
                     NotifyModified();
                 } else if ((ctrlId == ID_CHK_HEADPHONES_VOL || ctrlId == ID_CHK_SPEAKER_VOL ||
                             ctrlId == ID_CHK_WIN_VOL || ctrlId == ID_CHK_AIMP_VOL) && code == BN_CLICKED) {
@@ -1334,9 +1416,11 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             return 0;
         }
         case WM_HSCROLL: {
-            if (!loading_) {
-                UpdateVolumeLabels();
-                NotifyModified();
+            if (!loading_ && LOWORD(wParam) != TB_ENDTRACK) {
+                HWND slider = reinterpret_cast<HWND>(lParam);
+                if (UpdateSingleSliderLabel(slider)) {
+                    NotifyModified();
+                }
             }
             return 0;
         }
@@ -1346,7 +1430,7 @@ LRESULT OptionsFrame::HandleMessage(HWND hwnd, UINT msg, WPARAM wParam, LPARAM l
             int id = GetDlgCtrlID(ctrl);
             SetBkMode(hdc, TRANSPARENT);
             SetBkColor(hdc, bgColor_);
-            if (id == ID_LBL_HK_STATUS || id == ID_LBL_TIP) {
+            if (id == ID_LBL_HK_STATUS || id == ID_LBL_TIP || !IsWindowEnabled(ctrl)) {
                 SetTextColor(hdc, mutedTextColor_);
             } else {
                 SetTextColor(hdc, textColor_);
@@ -1394,9 +1478,29 @@ void OptionsFrame::SelectComboDeviceId(HWND combo, const std::wstring& targetId)
     SendMessageW(combo, CB_SETCURSEL, static_cast<WPARAM>(selIndex), 0);
 }
 
+PluginConfig OptionsFrame::BuildConfigFromControls() const {
+    PluginConfig cfg;
+    if (!hwnd_) return cfg;
+
+    cfg.headphonesDeviceId     = ReadComboDeviceId(comboHeadphones_);
+    cfg.speakerDeviceId        = ReadComboDeviceId(comboSpeaker_);
+    cfg.applyToWindowsEndpoint = (SendMessageW(chkWinVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.applyHeadphonesVolume  = (SendMessageW(chkHeadphonesVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.headphonesVolume       = static_cast<int>(SendMessageW(sliderHeadphonesVol_, TBM_GETPOS, 0, 0));
+    cfg.applySpeakerVolume     = (SendMessageW(chkSpeakerVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.speakerVolume          = static_cast<int>(SendMessageW(sliderSpeakerVol_, TBM_GETPOS, 0, 0));
+    cfg.applyToAimpVolume      = (SendMessageW(chkAimpVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
+    cfg.aimpHeadphonesVolume   = static_cast<int>(SendMessageW(sliderAimpHeadphonesVol_, TBM_GETPOS, 0, 0));
+    cfg.aimpSpeakerVolume      = static_cast<int>(SendMessageW(sliderAimpSpeakerVol_, TBM_GETPOS, 0, 0));
+    cfg.aimpGlobalHotkey       = static_cast<WORD>(SendMessageW(hkAimp_, HKM_GETHOTKEY, 0, 0) & 0xFFFF);
+    cfg.systemGlobalHotkey     = static_cast<WORD>(SendMessageW(hkSystem_, HKM_GETHOTKEY, 0, 0) & 0xFFFF);
+    return cfg;
+}
+
 void OptionsFrame::PopulateDevices(
     const std::wstring& preserveHeadphonesId,
-    const std::wstring& preserveSpeakerId) {
+    const std::wstring& preserveSpeakerId,
+    bool useExplicitPreserve) {
     devices_ = AudioEngine::EnumerateOutputDevices();
 
     // Preserve configured/selected devices that are temporarily disconnected (e.g. BT speaker off)
@@ -1412,7 +1516,7 @@ void OptionsFrame::PopulateDevices(
         devices_.push_back(std::move(offline));
     };
 
-    if (!preserveHeadphonesId.empty() || !preserveSpeakerId.empty()) {
+    if (useExplicitPreserve) {
         ensurePreserved(preserveHeadphonesId);
         ensurePreserved(preserveSpeakerId);
     } else if (plugin_) {
@@ -1438,6 +1542,7 @@ void OptionsFrame::PopulateDevices(
 void OptionsFrame::LoadFromConfig() {
     if (!plugin_ || !hwnd_) return;
     loading_ = true;
+    modified_ = false;
 
     const PluginConfig& cfg = plugin_->GetConfig();
 
@@ -1460,8 +1565,8 @@ void OptionsFrame::LoadFromConfig() {
 
     UpdateVolumeLabels();
     UpdateHotkeyStatus(
-        plugin_->IsAimpHotkeyOk(),
-        plugin_->IsSystemHotkeyOk(),
+        plugin_->GetAimpHotkeyStatus(),
+        plugin_->GetSystemHotkeyStatus(),
         cfg.aimpGlobalHotkey,
         cfg.systemGlobalHotkey);
     loading_ = false;
@@ -1490,7 +1595,7 @@ void OptionsFrame::ResetToDefaults() {
     SendMessageW(hkSystem_, HKM_SETHOTKEY, defaults.systemGlobalHotkey, 0);
 
     UpdateVolumeLabels();
-    UpdateHotkeyStatus(true, true, 0, 0);
+    UpdateHotkeyStatus(HotkeyRegStatus::Unassigned, HotkeyRegStatus::Unassigned, 0, 0);
     loading_ = false;
     NotifyModified();
 }
@@ -1504,34 +1609,44 @@ void OptionsFrame::SaveToConfig() {
     }
 
     PluginConfig& cfg = plugin_->GetConfigMutable();
-
-    cfg.headphonesDeviceId     = ReadComboDeviceId(comboHeadphones_);
-    cfg.speakerDeviceId        = ReadComboDeviceId(comboSpeaker_);
-    cfg.applyToWindowsEndpoint = (SendMessageW(chkWinVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    cfg.applyHeadphonesVolume  = (SendMessageW(chkHeadphonesVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    cfg.headphonesVolume       = static_cast<int>(SendMessageW(sliderHeadphonesVol_, TBM_GETPOS, 0, 0));
-    cfg.applySpeakerVolume     = (SendMessageW(chkSpeakerVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    cfg.speakerVolume          = static_cast<int>(SendMessageW(sliderSpeakerVol_, TBM_GETPOS, 0, 0));
-    cfg.applyToAimpVolume      = (SendMessageW(chkAimpVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-    cfg.aimpHeadphonesVolume   = static_cast<int>(SendMessageW(sliderAimpHeadphonesVol_, TBM_GETPOS, 0, 0));
-    cfg.aimpSpeakerVolume      = static_cast<int>(SendMessageW(sliderAimpSpeakerVol_, TBM_GETPOS, 0, 0));
-    cfg.aimpGlobalHotkey       = static_cast<WORD>(SendMessageW(hkAimp_, HKM_GETHOTKEY, 0, 0) & 0xFFFF);
-    cfg.systemGlobalHotkey     = static_cast<WORD>(SendMessageW(hkSystem_, HKM_GETHOTKEY, 0, 0) & 0xFFFF);
-
+    cfg = BuildConfigFromControls();
     cfg.Save(core_);
+    modified_ = false;
 
-    bool aimpOk = true;
-    bool systemOk = true;
-    plugin_->ApplyGlobalHotkeys(&aimpOk, &systemOk);
-    UpdateHotkeyStatus(aimpOk, systemOk, cfg.aimpGlobalHotkey, cfg.systemGlobalHotkey);
+    HotkeyRegStatus aimpStatus = HotkeyRegStatus::Unassigned;
+    HotkeyRegStatus systemStatus = HotkeyRegStatus::Unassigned;
+    plugin_->ApplyGlobalHotkeys(&aimpStatus, &systemStatus);
+    UpdateHotkeyStatus(aimpStatus, systemStatus, cfg.aimpGlobalHotkey, cfg.systemGlobalHotkey);
 }
 
 void OptionsFrame::NotifyModified() {
-    if (!core_) return;
+    if (modified_ || !core_) return;
+    modified_ = true;
     ComPtr<IAIMPServiceOptionsDialog> dlg;
     if (SUCCEEDED(core_->QueryInterface(IID_IAIMPServiceOptionsDialog, dlg.PutVoid())) && dlg) {
         dlg->FrameModified(this);
     }
+}
+
+bool OptionsFrame::UpdateSingleSliderLabel(HWND slider) {
+    HWND lbl = nullptr;
+    if (slider == sliderHeadphonesVol_)          lbl = lblHeadphonesVol_;
+    else if (slider == sliderSpeakerVol_)        lbl = lblSpeakerVol_;
+    else if (slider == sliderAimpHeadphonesVol_) lbl = lblAimpHeadphonesVol_;
+    else if (slider == sliderAimpSpeakerVol_)    lbl = lblAimpSpeakerVol_;
+    else return false;
+
+    if (!lbl) return false;
+    int vol = static_cast<int>(SendMessageW(slider, TBM_GETPOS, 0, 0));
+    std::wstring newText = std::to_wstring(vol) + L"%";
+
+    wchar_t curBuf[16]{};
+    GetWindowTextW(lbl, curBuf, 16);
+    if (newText == curBuf) {
+        return false;
+    }
+    SetWindowTextW(lbl, newText.c_str());
+    return true;
 }
 
 void OptionsFrame::UpdateVolumeLabels() {
@@ -1539,67 +1654,108 @@ void OptionsFrame::UpdateVolumeLabels() {
     const bool winMasterEnabled = (SendMessageW(chkWinVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
     const bool aimpEnabled = (SendMessageW(chkAimpVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
 
-    if (chkHeadphonesVol_) {
-        EnableWindow(chkHeadphonesVol_, winMasterEnabled ? TRUE : FALSE);
-    }
-    if (chkSpeakerVol_) {
-        EnableWindow(chkSpeakerVol_, winMasterEnabled ? TRUE : FALSE);
-    }
+    auto setEnabled = [](HWND ctrl, bool enabled) {
+        if (ctrl) {
+            BOOL want = enabled ? TRUE : FALSE;
+            if (IsWindowEnabled(ctrl) != want) {
+                EnableWindow(ctrl, want);
+                InvalidateRect(ctrl, nullptr, TRUE);
+            }
+        }
+    };
+
+    setEnabled(chkHeadphonesVol_, winMasterEnabled);
+    setEnabled(lblChkHeadphonesVol_, winMasterEnabled);
+    setEnabled(chkSpeakerVol_, winMasterEnabled);
+    setEnabled(lblChkSpeakerVol_, winMasterEnabled);
 
     if (sliderHeadphonesVol_ && lblHeadphonesVol_) {
         int vol = static_cast<int>(SendMessageW(sliderHeadphonesVol_, TBM_GETPOS, 0, 0));
         std::wstring text = std::to_wstring(vol) + L"%";
         SetWindowTextW(lblHeadphonesVol_, text.c_str());
         bool enabled = winMasterEnabled && (SendMessageW(chkHeadphonesVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        EnableWindow(sliderHeadphonesVol_, enabled ? TRUE : FALSE);
+        setEnabled(sliderHeadphonesVol_, enabled);
+        setEnabled(lblHeadphonesVol_, enabled);
     }
     if (sliderSpeakerVol_ && lblSpeakerVol_) {
         int vol = static_cast<int>(SendMessageW(sliderSpeakerVol_, TBM_GETPOS, 0, 0));
         std::wstring text = std::to_wstring(vol) + L"%";
         SetWindowTextW(lblSpeakerVol_, text.c_str());
         bool enabled = winMasterEnabled && (SendMessageW(chkSpeakerVol_, BM_GETCHECK, 0, 0) == BST_CHECKED);
-        EnableWindow(sliderSpeakerVol_, enabled ? TRUE : FALSE);
+        setEnabled(sliderSpeakerVol_, enabled);
+        setEnabled(lblSpeakerVol_, enabled);
     }
 
+    setEnabled(lblAimpHeadphonesVolText_, aimpEnabled);
     if (sliderAimpHeadphonesVol_ && lblAimpHeadphonesVol_) {
         int vol = static_cast<int>(SendMessageW(sliderAimpHeadphonesVol_, TBM_GETPOS, 0, 0));
         std::wstring text = std::to_wstring(vol) + L"%";
         SetWindowTextW(lblAimpHeadphonesVol_, text.c_str());
-        EnableWindow(sliderAimpHeadphonesVol_, aimpEnabled ? TRUE : FALSE);
+        setEnabled(sliderAimpHeadphonesVol_, aimpEnabled);
+        setEnabled(lblAimpHeadphonesVol_, aimpEnabled);
     }
+
+    setEnabled(lblAimpSpeakerVolText_, aimpEnabled);
     if (sliderAimpSpeakerVol_ && lblAimpSpeakerVol_) {
         int vol = static_cast<int>(SendMessageW(sliderAimpSpeakerVol_, TBM_GETPOS, 0, 0));
         std::wstring text = std::to_wstring(vol) + L"%";
         SetWindowTextW(lblAimpSpeakerVol_, text.c_str());
-        EnableWindow(sliderAimpSpeakerVol_, aimpEnabled ? TRUE : FALSE);
+        setEnabled(sliderAimpSpeakerVol_, aimpEnabled);
+        setEnabled(lblAimpSpeakerVol_, aimpEnabled);
     }
 }
 
-void OptionsFrame::UpdateHotkeyStatus(bool aimpOk, bool systemOk, WORD aimpHotkey, WORD systemHotkey) {
+void OptionsFrame::UpdateHotkeyStatusPreview() {
     if (!lblHkStatus_) return;
-    if (aimpHotkey == 0 && systemHotkey == 0) {
+    const WORD aimpHk = static_cast<WORD>(SendMessageW(hkAimp_, HKM_GETHOTKEY, 0, 0) & 0xFFFF);
+    const WORD sysHk = static_cast<WORD>(SendMessageW(hkSystem_, HKM_GETHOTKEY, 0, 0) & 0xFFFF);
+
+    if (LOBYTE(aimpHk) == 0 && LOBYTE(sysHk) == 0) {
         SetWindowTextW(lblHkStatus_,
-            L"Click a box and press any key combo (Esc to cancel). Works anywhere in Windows.");
-    } else if (LOBYTE(aimpHotkey) != 0 && LOBYTE(systemHotkey) != 0 &&
-               (HIBYTE(aimpHotkey) & (HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT | kHotkeyModWin)) ==
-               (HIBYTE(systemHotkey) & (HOTKEYF_SHIFT | HOTKEYF_CONTROL | HOTKEYF_ALT | kHotkeyModWin)) &&
-               (LOBYTE(aimpHotkey) == LOBYTE(systemHotkey) ||
-                (((HIBYTE(aimpHotkey) & HOTKEYF_CONTROL) != 0) &&
-                 (LOBYTE(aimpHotkey) == VK_CANCEL || LOBYTE(aimpHotkey) == VK_PAUSE) &&
-                 (LOBYTE(systemHotkey) == VK_CANCEL || LOBYTE(systemHotkey) == VK_PAUSE)))) {
+            L"Click a box and press any key combo (Esc to cancel). Click Apply to save.");
+    } else if (HotkeysEquivalent(aimpHk, sysHk)) {
         SetWindowTextW(lblHkStatus_,
             L"Warning: Both actions use the same hotkey. Choose two different key combos.");
-    } else if (!aimpOk && !systemOk) {
-        SetWindowTextW(lblHkStatus_,
-            L"Warning: Both hotkeys are already in use by another app. Try different combos.");
-    } else if (!aimpOk) {
-        SetWindowTextW(lblHkStatus_,
-            L"Warning: AIMP-only hotkey is already in use by another app. Try another combo.");
-    } else if (!systemOk) {
-        SetWindowTextW(lblHkStatus_,
-            L"Warning: System-wide hotkey is already in use by another app. Try another combo.");
     } else {
         SetWindowTextW(lblHkStatus_,
+            L"Hotkey updated — click Apply to register and activate.");
+    }
+}
+
+void OptionsFrame::UpdateHotkeyStatus(
+    HotkeyRegStatus aimpStatus,
+    HotkeyRegStatus systemStatus,
+    WORD aimpHotkey,
+    WORD systemHotkey) {
+    if (!lblHkStatus_) return;
+
+    const bool hasAimp = (LOBYTE(aimpHotkey) != 0);
+    const bool hasSystem = (LOBYTE(systemHotkey) != 0);
+
+    if (!hasAimp && !hasSystem) {
+        SetWindowTextW(lblHkStatus_,
+            L"Click a box and press any key combo (Esc to cancel). Works anywhere in Windows.");
+    } else if (aimpStatus == HotkeyRegStatus::Duplicate || systemStatus == HotkeyRegStatus::Duplicate ||
+               HotkeysEquivalent(aimpHotkey, systemHotkey)) {
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: Both actions use the same hotkey. Choose two different key combos.");
+    } else if (aimpStatus == HotkeyRegStatus::SystemError || systemStatus == HotkeyRegStatus::SystemError) {
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: Could not install Windows hotkey hook/window. Try a different key combo.");
+    } else if (aimpStatus == HotkeyRegStatus::InUseByOtherApp && systemStatus == HotkeyRegStatus::InUseByOtherApp) {
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: Both hotkeys are reserved or in use by another app. Try different combos.");
+    } else if (aimpStatus == HotkeyRegStatus::InUseByOtherApp) {
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: AIMP-only hotkey is reserved or in use by another app. Try another combo.");
+    } else if (systemStatus == HotkeyRegStatus::InUseByOtherApp) {
+        SetWindowTextW(lblHkStatus_,
+            L"Warning: System-wide hotkey is reserved or in use by another app. Try another combo.");
+    } else if (hasAimp && hasSystem) {
+        SetWindowTextW(lblHkStatus_,
             L"Global hotkeys active — work anywhere in Windows, even when AIMP is unfocused.");
+    } else {
+        SetWindowTextW(lblHkStatus_,
+            L"Global hotkey active — works anywhere in Windows, even when AIMP is unfocused.");
     }
 }

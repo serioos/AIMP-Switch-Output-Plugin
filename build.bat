@@ -6,15 +6,19 @@ setlocal
 ::   build.bat x86       -> builds 32-bit DLL (for 32-bit AIMP)
 ::   build.bat x64       -> builds 64-bit DLL
 
-set ARCH=%1
-if "%ARCH%"=="" set ARCH=x64
+set "ARCH=%~1"
+if "%ARCH%"=="" set "ARCH=x64"
 
 if /I "%ARCH%"=="x86" (
-    set CMAKE_ARCH=Win32
-    set BUILD_DIR=build-x86
+    set "CMAKE_ARCH=Win32"
+    set "BUILD_DIR=build-x86"
+) else if /I "%ARCH%"=="x64" (
+    set "CMAKE_ARCH=x64"
+    set "BUILD_DIR=build-x64"
 ) else (
-    set CMAKE_ARCH=x64
-    set BUILD_DIR=build-x64
+    echo [ERROR] Unsupported architecture: "%ARCH%"
+    echo Usage: build.bat [x64^|x86]
+    exit /b 1
 )
 
 if not exist "sdk\apiPlugin.h" (
