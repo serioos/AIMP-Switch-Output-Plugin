@@ -31,7 +31,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v6
 
       - name: Prepare AIMP SDK headers
         shell: pwsh
@@ -113,7 +113,7 @@ jobs:
           Compress-Archive -Path "dist\${{ matrix.arch }}\*" -DestinationPath "dist\aimp_audio_switcher-${{ matrix.arch }}.zip" -Force
 
       - name: Upload artifact (${{ matrix.arch }})
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: aimp_audio_switcher-${{ matrix.arch }}
           path: dist/aimp_audio_switcher-${{ matrix.arch }}.zip
@@ -126,13 +126,13 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Download all artifacts
-        uses: actions/download-artifact@v4
+        uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true
 
       - name: Publish Release
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@v3
         with:
           files: artifacts/*.zip
           generate_release_notes: true
