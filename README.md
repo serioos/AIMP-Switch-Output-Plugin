@@ -19,14 +19,14 @@ The existing device configuration keys are retained, so selected AIMP and Window
 
 ## Build with GitHub Actions (recommended)
 
-The repository includes `.github/workflows/build.yml`. After pushing this folder to a GitHub repository:
+The repository includes `.github/workflows/build.yml`. The workflow calls the build script through `bash`, so it does not depend on the executable permission bit being preserved when the repository is uploaded from Windows or extracted from a ZIP. After pushing this folder to a GitHub repository:
 
 1. Open the repository's **Actions** tab.
 2. Select **Build SwitchOutput (Windows x64)**.
 3. Select **Run workflow**, or push a commit / open a pull request to trigger it automatically.
 4. Open the successful run and download the **SwitchOutput-windows-x64** artifact.
 
-The workflow downloads AIMP SDK v5.40 from AIMP's official download center and verifies its SHA-256 before compiling. The SDK headers are used only in the build runner and are not included in the resulting artifact. The exact checksum is pinned in the workflow; update it deliberately if AIMP publishes a newer SDK archive.
+The workflow uses Node.js 24-compatible `actions/checkout@v7` and `actions/upload-artifact@v7`, and downloads AIMP SDK v5.40 from AIMP's official download center and verifies its SHA-256 before compiling. The SDK headers are used only in the build runner and are not included in the resulting artifact. The exact checksum is pinned in the workflow; update it deliberately if AIMP publishes a newer SDK archive.
 
 The artifact contains:
 
@@ -50,7 +50,7 @@ Requirements:
 From the repository root:
 
 ```bash
-./source/build.sh /absolute/path/to/AIMP-SDK/Sources/Cpp [output.dll]
+bash source/build.sh /absolute/path/to/AIMP-SDK/Sources/Cpp [output.dll]
 ```
 
 If the output path is omitted, the DLL is written to the plugin folder as `aimp_switchOutput.dll`.

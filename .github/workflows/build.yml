@@ -22,7 +22,7 @@ jobs:
 
     steps:
       - name: Check out plugin source
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install MinGW-w64 and packaging tools
         run: |
@@ -61,7 +61,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p build
-          ./source/build.sh "$AIMP_SDK_CPP" "$PWD/build/aimp_switchOutput.dll"
+          bash source/build.sh "$AIMP_SDK_CPP" "$PWD/build/aimp_switchOutput.dll"
           x86_64-w64-mingw32-objdump -f build/aimp_switchOutput.dll
           file build/aimp_switchOutput.dll
           file build/aimp_switchOutput.dll | grep -F "PE32+" >/dev/null
@@ -81,7 +81,7 @@ jobs:
           )
 
       - name: Upload Windows x64 plugin artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: SwitchOutput-windows-x64
           path: |
