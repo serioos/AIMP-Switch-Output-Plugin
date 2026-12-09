@@ -1,0 +1,1 @@
+# AIMP-Switch-Output-Plugin
