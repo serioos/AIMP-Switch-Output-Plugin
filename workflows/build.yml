@@ -1,0 +1,92 @@
+name: Build SwitchOutput (Windows x64)
+
+on:
+  push:
+    branches: ["**"]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: switchoutput-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-x64:
+    name: Build AIMP plugin (Windows x64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+
+    steps:
+      - name: Check out plugin source
+        uses: actions/checkout@v4
+
+      - name: Install MinGW-w64 and packaging tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install --yes --no-install-recommends \
+            ca-certificates curl file unzip zip \
+            binutils-mingw-w64-x86-64 \
+            g++-mingw-w64-x86-64-posix
+
+      - name: Download and verify official AIMP SDK v5.40
+        shell: bash
+        env:
+          AIMP_SDK_URL: https://aimp.ru/?do=download.file&id=15
+          AIMP_SDK_SHA256: 5ecf7225f522a4c2de45b7b958d0edb4363b218caccfd141289bd5e675bb50d1
+        run: |
+          set -euo pipefail
+          sdk_zip="$RUNNER_TEMP/aimp-sdk-v5.40.zip"
+          sdk_root="$RUNNER_TEMP/aimp-sdk-v5.40"
+          curl --fail --location --retry 4 --retry-all-errors \
+            --user-agent "GitHub Actions SwitchOutput build" \
+            "$AIMP_SDK_URL" --output "$sdk_zip"
+          echo "$AIMP_SDK_SHA256  $sdk_zip" | sha256sum --check --status
+          mkdir -p "$sdk_root"
+          unzip -q "$sdk_zip" -d "$sdk_root"
+          sdk_cpp="$(find "$sdk_root" -type f -name apiCore.h -printf '%h\n' -quit)"
+          if [[ -z "$sdk_cpp" ]]; then
+            echo "ERROR: apiCore.h was not found in the verified AIMP SDK archive." >&2
+            find "$sdk_root" -maxdepth 5 -type f | head -100 >&2
+            exit 1
+          fi
+          echo "AIMP_SDK_CPP=$sdk_cpp" >> "$GITHUB_ENV"
+          echo "Using AIMP SDK headers: $sdk_cpp"
+
+      - name: Build DLL
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p build
+          ./source/build.sh "$AIMP_SDK_CPP" "$PWD/build/aimp_switchOutput.dll"
+          x86_64-w64-mingw32-objdump -f build/aimp_switchOutput.dll
+          file build/aimp_switchOutput.dll
+          file build/aimp_switchOutput.dll | grep -F "PE32+" >/dev/null
+
+      - name: Assemble distributable plugin folder
+        shell: bash
+        run: |
+          set -euo pipefail
+          package_root="$PWD/dist/aimp_switchOutput"
+          mkdir -p "$package_root"
+          install -m 0644 build/aimp_switchOutput.dll "$package_root/aimp_switchOutput.dll"
+          cp -a Langs "$package_root/Langs"
+          cp README.md PATCH_NOTES.md "$package_root/"
+          (
+            cd dist
+            zip -qr SwitchOutput-windows-x64.zip aimp_switchOutput
+          )
+
+      - name: Upload Windows x64 plugin artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SwitchOutput-windows-x64
+          path: |
+            build/aimp_switchOutput.dll
+            dist/SwitchOutput-windows-x64.zip
+          if-no-files-found: error
+          compression-level: 9
+          retention-days: 30
